@@ -22,6 +22,8 @@
 
 package io.bosonnetwork.photonmessaging;
 
+import io.bosonnetwork.photonmessaging.exceptions.ConnectionException;
+
 /**
  * A listener interface for receiving connection state change events.
  * Implementations of this interface can be used to monitor the lifecycle
@@ -51,5 +53,14 @@ public interface ConnectionListener {
 	 * Called when the connection has been closed or unexpectedly lost.
 	 */
 	default void onDisconnected() {
+	}
+
+	/**
+	 * Called when the connection stops after an unrecoverable failure (for example,
+	 * a terminal server refusal during a background reconnect).
+	 *
+	 * @param cause the unrecoverable connection failure.
+	 */
+	default void onConnectionFailed(ConnectionException cause) {
 	}
 }

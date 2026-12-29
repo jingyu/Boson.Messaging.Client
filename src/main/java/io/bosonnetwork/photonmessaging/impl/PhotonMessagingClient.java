@@ -24,14 +24,16 @@ package io.bosonnetwork.photonmessaging.impl;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +47,7 @@ import java.util.stream.Collectors;
 
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
 import io.netty.handler.codec.mqtt.MqttQoS;
+import io.netty.handler.codec.mqtt.MqttVersion;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
@@ -53,8 +56,10 @@ import io.vertx.core.net.TrustOptions;
 import io.vertx.mqtt.MqttClient;
 import io.vertx.mqtt.MqttClientOptions;
 import io.vertx.mqtt.MqttConnectionException;
+import io.vertx.mqtt.messages.MqttPubAckMessage;
 import io.vertx.mqtt.messages.MqttPublishMessage;
 import io.vertx.mqtt.messages.MqttSubAckMessage;
+import io.vertx.mqtt.messages.codes.MqttPubAckReasonCode;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -66,7 +71,9 @@ import io.bosonnetwork.Node;
 import io.bosonnetwork.PeerInfo;
 import io.bosonnetwork.crypto.CryptoException;
 import io.bosonnetwork.crypto.CryptoIdentity;
+import io.bosonnetwork.crypto.Hash;
 import io.bosonnetwork.crypto.HybridTrustManager;
+import io.bosonnetwork.crypto.KeyDerivation;
 import io.bosonnetwork.crypto.Random;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.json.Json;
@@ -93,6 +100,7 @@ import io.bosonnetwork.photonmessaging.exceptions.ConnectionException;
 import io.bosonnetwork.photonmessaging.exceptions.ContactNotExistsException;
 import io.bosonnetwork.photonmessaging.exceptions.InsufficientPermissionException;
 import io.bosonnetwork.photonmessaging.exceptions.MessageTimeoutException;
+import io.bosonnetwork.photonmessaging.exceptions.MessagingException;
 import io.bosonnetwork.photonmessaging.exceptions.NotChannelMemberException;
 import io.bosonnetwork.photonmessaging.exceptions.NotConnectedException;
 import io.bosonnetwork.photonmessaging.exceptions.RevisionNotMonotonicException;
@@ -148,16 +156,13 @@ public class PhotonMessagingClient implements MessagingClient {
 	// Thread-confinement invariant: these collections are accessed ONLY on this client's
 	// event-loop context (from sendMessageInternal/sendRpcCall, which public methods reach
 	// via context.call, and from the MQTT publish/response handlers which run on the same
-	// context). They are therefore intentionally plain HashMaps/HashSets, not concurrent
+	// context). They are therefore intentionally plain HashMaps, not concurrent
 	// collections. Do not touch them from any other thread without marshaling onto context first.
 	private final Map<Integer, PhotonMessage<?>> inflightMessages;
 	private final Map<Long, RpcCall<?>> inflightRpcCalls;
 
-	// Packet ids whose broker acknowledgement arrived before the publish itself had been recorded in
-	// [inflightMessages]. A message can only be registered once publish() hands back its packet id, so
-	// an acknowledgement that overtakes that would otherwise find nothing to complete and the send would
-	// hang forever. Parking the id here lets the registration see it and complete the message at once.
-	private final Set<Integer> earlyAcknowledgements;
+	// Retain the outcome when PUBACK arrives before publish() has returned its packet id.
+	private final Map<Integer, MqttPubAckReasonCode> earlyAcknowledgements;
 
 	// NO_TIMER (-1) means "no timer scheduled". Vert.x timer ids are non-negative and start at 0,
 	// so 0 is a valid id and cannot be used as the unset sentinel.
@@ -201,6 +206,8 @@ public class PhotonMessagingClient implements MessagingClient {
 	// keep-alive so recovery beats the ping timeout.
 	private static final long READINESS_WATCHDOG_TIMEOUT_MS = Duration.ofSeconds(20).toMillis();
 
+	private static final byte[] FRIEND_ACCEPT_KDF_CONTEXT = "PHOTONFA".getBytes(StandardCharsets.US_ASCII);
+
 	// Seconds to wait for a QoS-1 publish acknowledgement before failing the message. Applies to publish
 	// acknowledgements only - CONNACK and SUBACK are not covered by it - so connection setup is
 	// unaffected. Set well above any healthy round trip (a 256 KB payload on a poor link still lands
@@ -237,7 +244,7 @@ public class PhotonMessagingClient implements MessagingClient {
 
 		this.inflightMessages = new HashMap<>();
 		this.inflightRpcCalls = new HashMap<>();
-		this.earlyAcknowledgements = new HashSet<>();
+		this.earlyAcknowledgements = new HashMap<>();
 
 		// Prepare directories with plain NIO so the constructor does not depend on a Vert.x
 		// instance (the internal Vertx, if any, does not exist until start()).
@@ -588,12 +595,16 @@ public class PhotonMessagingClient implements MessagingClient {
 					PhotonMessage<Handshake> message = new PhotonMessage<>(messageId,
 							userId, Message.Type.HANDSHAKE_MESSAGE, now, hs);
 					log.trace("Sending friend request to {}", userId);
-					return sendMessageInternal(message).compose(packetId -> context.succeededFuture(),
-							error -> {
-								log.error("Failed to send friend request to {}", userId, error);
-								repository.removeFriendRequest(userId);
+					return sendMessageInternal(message)
+							.recover(error -> context.onContext(repository.removeFriendRequest(userId))
+									.transform(ignored -> context.<Integer>failedFuture(error)))
+							.compose(packetId -> context.onContext(message.getFuture()).recover(error -> {
+								if (error instanceof PublishRejectedException)
+									return context.onContext(repository.removeFriendRequest(userId))
+											.transform(ignored -> context.<Void>failedFuture(error));
 								return context.failedFuture(error);
-							});
+							}))
+							.onFailure(error -> log.error("Failed to send friend request to {}", userId, error));
 				})));
 	}
 
@@ -622,7 +633,8 @@ public class PhotonMessagingClient implements MessagingClient {
 			});
 		}).compose(fr -> {
 			PhotonFriendRequest request = (PhotonFriendRequest) Objects.requireNonNull(fr);
-			Signature.KeyPair sessionKeypair = Signature.KeyPair.random();
+			Signature.KeyPair sessionKeypair = deriveFriendSessionKey(
+					config.getUserKey().privateKey(), userId, request.getCreatedAt());
 			byte[] sessionKey = sessionKeypair.privateKey().bytes();
 			long now = originTimestamp();
 			Handshake hs = Handshake.friendRequestAccept(sessionKey, now);
@@ -632,7 +644,7 @@ public class PhotonMessagingClient implements MessagingClient {
 				PhotonMessage<Handshake> message = new PhotonMessage<>(messageId,
 						userId, Message.Type.HANDSHAKE_MESSAGE, now, hs);
 				log.trace("Sending friend request accept to {}", userId);
-				return sendMessageInternal(message).compose(packetId -> {
+				return sendMessageInternal(message).compose(packetId -> context.onContext(message.getFuture())).compose(ack -> {
 					request.accept();
 					log.trace("Friend request accept sent to {}", userId);
 					return context.onContext(repository.putFriendRequest(request)).compose(vv -> {
@@ -645,6 +657,24 @@ public class PhotonMessagingClient implements MessagingClient {
 		});
 
 		return ContextualFuture.ofCaller(context.context(), future);
+	}
+
+	static Signature.KeyPair deriveFriendSessionKey(Signature.PrivateKey userKey, Id peerId, long createdAt) {
+		byte[] userSeed = userKey.seed();
+		byte[] subKey = null;
+		byte[] sessionSeed = null;
+		try {
+			subKey = KeyDerivation.deriveKey(userSeed, 0L, FRIEND_ACCEPT_KDF_CONTEXT, KeyDerivation.MASTER_KEY_BYTES);
+			byte[] createdAtBytes = ByteBuffer.allocate(Long.BYTES).putLong(createdAt).array();
+			sessionSeed = Hash.sha256(subKey, peerId.bytesUnsafe(), createdAtBytes);
+			return Signature.KeyPair.fromSeed(sessionSeed);
+		} finally {
+			Arrays.fill(userSeed, (byte) 0);
+			if (subKey != null)
+				Arrays.fill(subKey, (byte) 0);
+			if (sessionSeed != null)
+				Arrays.fill(sessionSeed, (byte) 0);
+		}
 	}
 
 	@Override
@@ -1421,8 +1451,17 @@ public class PhotonMessagingClient implements MessagingClient {
 		long delayMs = Math.max(1L, delaySeconds * 1000L);
 		reconnectTimer = context.setTimer(delayMs, tid -> {
 			reconnectTimer = NO_TIMER;
-			if (isCurrentRun(generation))
-				connect(generation);
+			if (!isCurrentRun(generation))
+				return;
+			connect(generation).onFailure(error -> {
+				if (!isCurrentRun(generation))
+					return;
+				running.set(false);
+				ConnectionException failure = error instanceof ConnectionException ce
+						? ce
+						: new ConnectionException(error);
+				stopInternal().onComplete(ignored -> listeners.onConnectionFailed(failure));
+			});
 		});
 	}
 
@@ -1500,8 +1539,11 @@ public class PhotonMessagingClient implements MessagingClient {
 				// Stage 2: request sent successfully - await the response future. If the call
 				// later fails (timeout or RPC error), drop the pending call. The success path
 				// removes it when the matching response arrives (see onResponse).
-				.compose(packetId -> (Future<R>) context.onContext(call.getFuture())
-						.onFailure(e -> inflightRpcCalls.remove(call.getId())));
+				.compose(packetId -> {
+					message.getFuture().onFailure(call::fail);
+					return (Future<R>) context.onContext(call.getFuture())
+							.onFailure(e -> inflightRpcCalls.remove(call.getId()));
+				});
 	}
 
 	protected Future<Message> sendMessage(Message message) {
@@ -1553,20 +1595,23 @@ public class PhotonMessagingClient implements MessagingClient {
 			} catch (Exception e) {
 				return Future.failedFuture(new NotConnectedException("Not connected to the messaging service"));
 			}
-			return context.onContext(published).andThen(ar -> {
-				if (ar.succeeded()) {
-					int packetId = ar.result();
-					log.debug("Sending message {} to {}, packetId {} ...", message.getId(), message.getRecipient(), packetId);
-					// The broker's acknowledgement can in principle overtake this registration; if it
-					// already did, complete the message here instead of leaving it pending forever.
-					if (earlyAcknowledgements.remove(packetId))
-						message.sent();
-					else
-						inflightMessages.put(packetId, message);
-				} else {
-					log.error("Send message {} to {} failed", message.getId(), message.getRecipient(), ar.cause());
+			return context.onContext(published).compose(packetId -> {
+				if (this.mqttClient != mqttClient) {
+					message.failed(new NotConnectedException("Connection lost before the message was acknowledged"));
+					return Future.succeededFuture(packetId);
 				}
-			}).recover(cause -> cause instanceof NullPointerException
+
+				log.debug("Sending message {} to {}, packetId {} ...", message.getId(), message.getRecipient(), packetId);
+				MqttPubAckReasonCode earlyAck = earlyAcknowledgements.remove(packetId);
+				if (earlyAck != null)
+					completePublish(message, earlyAck);
+				else if (!mqttClient.isConnected())
+					message.failed(new NotConnectedException("Connection lost before the message was acknowledged"));
+				else
+					inflightMessages.put(packetId, message);
+				return Future.succeededFuture(packetId);
+			}).onFailure(error -> log.error("Send message {} to {} failed", message.getId(), message.getRecipient(), error))
+					.recover(cause -> cause instanceof NullPointerException
 					? Future.failedFuture(new NotConnectedException("Not connected to the messaging service"))
 					: Future.failedFuture(cause));
 		});
@@ -1803,7 +1848,7 @@ public class PhotonMessagingClient implements MessagingClient {
 						.setAutoGeneratedClientId(false)
 						.setClientId(getDeviceId().toBase58String())
 						.setUsername(getUserId().toBase58String())
-						.setPassword(getPassword() + "?contactsRevision=" + revision)
+						.setPassword(getPassword())
 						// Sized to carry a one-minute inline voice note (~120-150 KB Opus/Ogg) in a single
 						// message, with headroom for the envelope. This bounds what a client will both send
 						// and receive, so every client must share this cap; a smaller-cap receiver would
@@ -1825,6 +1870,10 @@ public class PhotonMessagingClient implements MessagingClient {
 						.setAckTimeout(ACK_TIMEOUT)
 						.setHostnameVerificationAlgorithm("")
 						.setCleanSession(false);
+				options.setVersion(MqttVersion.MQTT_5.protocolLevel());
+				// Keep the session until Photon expires it under its own retention policy.
+				options.setSessionExpireInterval(0xFFFFFFFFL);
+				options.setAutoServerRedirect(false);
 
 				URI serviceEndpoint = Objects.requireNonNull(this.serviceEndpoint, "INTERNAL ERROR: inconsistent state - serviceEndpoint not initialized");
 				if (Objects.equals("mqtts", serviceEndpoint.getScheme())) {
@@ -1838,13 +1887,14 @@ public class PhotonMessagingClient implements MessagingClient {
 				client.closeHandler((v2) -> onClose(generation, client))
 						.subscribeCompletionHandler(m -> onSubscribeCompletion(generation, m))
 						.publishHandler(this::onPublish)
-						.publishCompletionHandler(this::onPublishCompletion)
-						.publishCompletionExpirationHandler(this::onPublishCompletionExpiration)
-						.publishCompletionUnknownPacketIdHandler(this::onPublishCompletionUnknownPacketId)
+						.publishAckMessageHandler(ack -> onPublishAcknowledged(client, ack))
+						.publishCompletionExpirationHandler(packetId -> onPublishCompletionExpiration(client, packetId))
 						.unsubscribeCompletionHandler(this::onUnsubscribeCompletion)
 						.exceptionHandler((e) -> log.error("Messaging client error", e));
 
-				return context.onContext(client.connect(serviceEndpoint.getPort(), serviceEndpoint.getHost())).compose(ack -> {
+				Map<String, String> connectProperties = Map.of("contactsRevision", Integer.toString(revision));
+				return context.onContext(client.connect(serviceEndpoint.getPort(), serviceEndpoint.getHost(),
+						null, connectProperties)).compose(ack -> {
 					if (!isCurrentRun(generation)) {
 						if (this.connectingClient == client)
 							this.connectingClient = null;
@@ -1934,19 +1984,19 @@ public class PhotonMessagingClient implements MessagingClient {
 
 		MqttConnectReturnCode rc = mce.code();
 		switch (rc) {
-			case CONNECTION_REFUSED_UNACCEPTABLE_PROTOCOL_VERSION -> {
+			case CONNECTION_REFUSED_UNACCEPTABLE_PROTOCOL_VERSION, CONNECTION_REFUSED_UNSUPPORTED_PROTOCOL_VERSION -> {
 				log.error("Connection refused: unacceptable protocol version", error);
 				return Optional.of(Future.failedFuture(new ConnectionException(
 						ConnectionException.Reason.UNACCEPTABLE_PROTOCOL_VERSION,
 						"Connection refused: unacceptable protocol version", error)));
 			}
-			case CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD -> {
+			case CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD, CONNECTION_REFUSED_BAD_USERNAME_OR_PASSWORD -> {
 				log.error("Connection refused: invalid client credentials", error);
 				return Optional.of(Future.failedFuture(new ConnectionException(
 						ConnectionException.Reason.INVALID_CREDENTIALS,
 						"Connection refused: invalid client credentials", error)));
 			}
-			case CONNECTION_REFUSED_NOT_AUTHORIZED -> {
+			case CONNECTION_REFUSED_NOT_AUTHORIZED, CONNECTION_REFUSED_NOT_AUTHORIZED_5 -> {
 				log.error("Connection refused: client not authorized", error);
 				return Optional.of(Future.failedFuture(new ConnectionException(
 						ConnectionException.Reason.NOT_AUTHORIZED,
@@ -2082,22 +2132,41 @@ public class PhotonMessagingClient implements MessagingClient {
 			message.failed(new NotConnectedException("Connection lost before the message was acknowledged"));
 	}
 
-	private void onPublishCompletion(int packetId) {
-		log.trace("Received publish completion for packetId {}", packetId);
+	private void onPublishAcknowledged(MqttClient client, MqttPubAckMessage ack) {
+		if (this.mqttClient != client)
+			return;
 
+		int packetId = ack.messageId();
+		log.trace("Received PUBACK for packetId {} with reason {}", packetId, ack.code());
 		PhotonMessage<?> message = inflightMessages.remove(packetId);
 		if (message == null) {
-			// The acknowledgement beat the registration in sendMessageInternal; park it so that
-			// registration completes the message the moment it runs, instead of stranding it.
-			log.debug("Publish completion for packet {} arrived before its registration", packetId);
-			earlyAcknowledgements.add(packetId);
+			earlyAcknowledgements.put(packetId, ack.code());
 			return;
 		}
 
-		message.sent();
+		completePublish(message, ack.code());
 	}
 
-	private void onPublishCompletionExpiration(int packetId) {
+	private void completePublish(PhotonMessage<?> message, MqttPubAckReasonCode code) {
+		if (code.isError()) {
+			message.failed(new PublishRejectedException(message.getId(), code));
+		} else {
+			message.sent();
+		}
+	}
+
+	private static final class PublishRejectedException extends MessagingException {
+		private static final long serialVersionUID = 1L;
+
+		private PublishRejectedException(Id messageId, MqttPubAckReasonCode code) {
+			super("Broker rejected message " + messageId + " with PUBACK " + code);
+		}
+	}
+
+	private void onPublishCompletionExpiration(MqttClient client, int packetId) {
+		if (this.mqttClient != client)
+			return;
+
 		log.trace("Received publish completion expiration for packetId {}", packetId);
 
 		PhotonMessage<?> message = inflightMessages.remove(packetId);
@@ -2109,14 +2178,6 @@ public class PhotonMessagingClient implements MessagingClient {
 
 		// Sent message failed, remove it from the sending messages
 		message.failed(new MessageTimeoutException("Get message ACK timeout"));
-	}
-
-	private void onPublishCompletionUnknownPacketId(int packetId) {
-		log.warn("INTERNAL WARN: unknown packet {}", packetId);
-		// check is existing message associated with the unknown packet id
-		PhotonMessage<?> message = inflightMessages.remove(packetId);
-		if (message != null)
-			message.sent();
 	}
 
 	private void onPublish(MqttPublishMessage mm) {

@@ -205,7 +205,7 @@ class PhotonMessagingClientContextTests {
 	@Test
 	void stopCancelsReconnectAndPeriodicTimers(Vertx vertx) throws Exception {
 		MqttServer server = await(MqttServer.create(vertx)
-				.endpointHandler(endpoint -> endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE))
+				.endpointHandler(endpoint -> endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE_5))
 				.listen(0, "127.0.0.1"));
 		SqliteDatabase store = new SqliteDatabase("jdbc:sqlite:" + directory.resolve("reconnect-timers.db"), 1);
 		Configuration config = Configuration.builder()
@@ -401,7 +401,7 @@ class PhotonMessagingClientContextTests {
 		AtomicInteger attempt = new AtomicInteger();
 		MqttServer server = await(MqttServer.create(vertx).endpointHandler(endpoint -> {
 			if (attempt.incrementAndGet() == 1) {
-				endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD);
+				endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_BAD_USERNAME_OR_PASSWORD);
 				return;
 			}
 			endpoint.subscribeHandler(subscription -> endpoint.subscribeAcknowledge(subscription.messageId(),

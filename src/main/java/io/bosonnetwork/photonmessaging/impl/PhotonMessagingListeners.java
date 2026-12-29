@@ -43,6 +43,7 @@ import io.bosonnetwork.photonmessaging.MessageDeliveryReceipt;
 import io.bosonnetwork.photonmessaging.MessageListener;
 import io.bosonnetwork.photonmessaging.SessionInfo;
 import io.bosonnetwork.photonmessaging.SessionListener;
+import io.bosonnetwork.photonmessaging.exceptions.ConnectionException;
 
 public class PhotonMessagingListeners implements ConnectionListener, MessageListener, ContactListener, ChannelListener, SessionListener, FriendRequestListener {
 	// Listeners are stored in the CopyOnWriteArrayList-backed *ListenerArray wrappers (even a
@@ -107,6 +108,11 @@ public class PhotonMessagingListeners implements ConnectionListener, MessageList
 		@Override
 		public void onDisconnected() {
 			dispatch("onDisconnected", listener::onDisconnected);
+		}
+
+		@Override
+		public void onConnectionFailed(ConnectionException cause) {
+			dispatch("onConnectionFailed", () -> listener.onConnectionFailed(cause));
 		}
 	}
 
@@ -326,6 +332,18 @@ public class PhotonMessagingListeners implements ConnectionListener, MessageList
 				listener.onDisconnected();
 			} catch (Throwable t) {
 				log.error("Error dispatching onDisconnected to listener: {}", listener, t);
+			}
+		}
+	}
+
+	@Override
+	public void onConnectionFailed(ConnectionException cause) {
+		ConnectionListener listener = connectionListener;
+		if (listener != null) {
+			try {
+				listener.onConnectionFailed(cause);
+			} catch (Throwable t) {
+				log.error("Error dispatching onConnectionFailed to listener: {}", listener, t);
 			}
 		}
 	}

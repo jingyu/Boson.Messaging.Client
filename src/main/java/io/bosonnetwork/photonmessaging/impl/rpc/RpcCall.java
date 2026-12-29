@@ -103,6 +103,10 @@ public class RpcCall<R> {
 		}
 	}
 
+	public void fail(Throwable error) {
+		responsePromise.tryFail(error);
+	}
+
 	// A timeout <= 0 means "wait indefinitely" (no timeout); a positive timeout fails the
 	// future with RpcTimeoutException after that many milliseconds.
 	public Future<@Nullable R> getFuture() {

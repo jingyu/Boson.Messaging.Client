@@ -27,6 +27,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import org.slf4j.Logger;
 
 import io.bosonnetwork.photonmessaging.ConnectionListener;
+import io.bosonnetwork.photonmessaging.exceptions.ConnectionException;
 
 public class ConnectionListenerArray extends CopyOnWriteArrayList<ConnectionListener> implements ConnectionListener {
 	private static final long serialVersionUID = -7838487839783662456L;
@@ -78,6 +79,17 @@ public class ConnectionListenerArray extends CopyOnWriteArrayList<ConnectionList
 				listener.onDisconnected();
 			} catch (Throwable t) {
 				log.error("Error dispatching onDisconnected to listener: {}", listener, t);
+			}
+		}
+	}
+
+	@Override
+	public void onConnectionFailed(ConnectionException cause) {
+		for (ConnectionListener listener : this) {
+			try {
+				listener.onConnectionFailed(cause);
+			} catch (Throwable t) {
+				log.error("Error dispatching onConnectionFailed to listener: {}", listener, t);
 			}
 		}
 	}
