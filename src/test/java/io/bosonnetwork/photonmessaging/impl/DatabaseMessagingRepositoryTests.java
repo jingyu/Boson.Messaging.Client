@@ -2,6 +2,7 @@ package io.bosonnetwork.photonmessaging.impl;
 
 import net.datafaker.Faker;
 
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -9,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -16,6 +18,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
+import io.vertx.sqlclient.templates.SqlTemplate;
 
 import io.bosonnetwork.Id;
 import io.bosonnetwork.crypto.Random;
@@ -24,6 +27,7 @@ import io.bosonnetwork.photonmessaging.Contact;
 import io.bosonnetwork.photonmessaging.DeliveryStatus;
 import io.bosonnetwork.photonmessaging.FriendRequest;
 import io.bosonnetwork.photonmessaging.Message;
+import io.bosonnetwork.photonmessaging.exceptions.RepositoryException;
 import io.bosonnetwork.photonmessaging.impl.database.PostgresDatabase;
 import io.bosonnetwork.photonmessaging.impl.database.SqliteDatabase;
 import io.bosonnetwork.utils.FileUtils;
@@ -34,6 +38,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -43,8 +48,11 @@ import io.vertx.junit5.VertxTestContext;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @ExtendWith(VertxExtension.class)
@@ -645,7 +653,7 @@ public class DatabaseMessagingRepositoryTests {
 	void testFriendRequestAcceptanceFlow(String name, MessagingRepository repo, VertxTestContext context) {
 		Id userId = Id.random();
 		Id initiatorId = Id.random();
-		FriendRequest request = new PhotonFriendRequest(userId, initiatorId, faker.lorem().sentence());
+		FriendRequest request = new PhotonFriendRequest(userId, initiatorId, faker.lorem().sentence(), Id.random());
 
 		repo.putFriendRequest(request)
 				.compose(v -> repo.getFriendRequest(userId))
@@ -679,8 +687,11 @@ public class DatabaseMessagingRepositoryTests {
 	void testFriendRequestRoundTrip(String name, MessagingRepository repo, VertxTestContext context) {
 		Id userId = Id.random();
 		Id initiatorId = Id.random();
-		PhotonFriendRequest request = new PhotonFriendRequest(userId, initiatorId, "Hello", 1000, 2000);
-		PhotonFriendRequest noHello = new PhotonFriendRequest(Id.random(), initiatorId, null, 1500, 1500);
+		Id outgoingMessageId = Id.random();
+		Id noHelloMessageId = Id.random();
+		Id incomingMessageId = Id.random();
+		PhotonFriendRequest request = new PhotonFriendRequest(userId, initiatorId, "Hello", 1000, 2000, outgoingMessageId);
+		PhotonFriendRequest noHello = new PhotonFriendRequest(Id.random(), initiatorId, null, 1500, 1500, noHelloMessageId);
 
 		repo.getFriendRequest(userId)
 				.compose(missing -> {
@@ -700,6 +711,10 @@ public class DatabaseMessagingRepositoryTests {
 						assertEquals(2000, fr.getUpdatedAt());
 						assertFalse(fr.isAccepted());
 						assertEquals(0, fr.getAcceptedAt());
+						assertEquals(outgoingMessageId, fr.getMessageId());
+						assertEquals(DeliveryStatus.UNDELIVERED, fr.getDeliveryStatus());
+						assertNull(fr.getDeliveryReason());
+						assertEquals(0, fr.getDeliveryAt());
 					});
 					return repo.getFriendRequest(noHello.getUserId());
 				})
@@ -707,6 +722,7 @@ public class DatabaseMessagingRepositoryTests {
 					context.verify(() -> {
 						assertNotNull(fr);
 						assertNull(fr.getHello());
+						assertEquals(noHelloMessageId, fr.getMessageId());
 					});
 					// Putting an existing request again updates it in place.
 					request.accept(3000);
@@ -721,10 +737,11 @@ public class DatabaseMessagingRepositoryTests {
 						assertEquals(3000, fr.getUpdatedAt());
 						assertEquals(1000, fr.getCreatedAt());
 						assertEquals("Hello", fr.getHello());
+						assertEquals(outgoingMessageId, fr.getMessageId());
 					});
 					// A new request from the other side replaces the accepted outgoing one entirely:
-					// direction, greeting, times and state.
-					return repo.putFriendRequest(new PhotonFriendRequest(userId, userId, "Hello back", 5000, 5000));
+					// direction, greeting, times, messageId and state.
+					return repo.putFriendRequest(new PhotonFriendRequest(userId, userId, "Hello back", 5000, 5000, incomingMessageId));
 				})
 				.compose(v -> repo.getFriendRequest(userId))
 				.compose(fr -> {
@@ -737,6 +754,10 @@ public class DatabaseMessagingRepositoryTests {
 						assertEquals(5000, fr.getUpdatedAt());
 						assertFalse(fr.isAccepted());
 						assertEquals(0, fr.getAcceptedAt());
+						assertEquals(incomingMessageId, fr.getMessageId());
+						assertEquals(DeliveryStatus.UNDELIVERED, fr.getDeliveryStatus());
+						assertNull(fr.getDeliveryReason());
+						assertEquals(0, fr.getDeliveryAt());
 					});
 					return repo.getFriendRequests();
 				})
@@ -751,12 +772,251 @@ public class DatabaseMessagingRepositoryTests {
 	@ParameterizedTest(name = "{0}")
 	@MethodSource("databaseProvider")
 	@Timeout(value = 10, timeUnit = TimeUnit.SECONDS)
+	void testFriendRequestDeliveryReceiptPersistenceAndFilters(String name, MessagingRepository repo, VertxTestContext context) {
+		Id self = Id.random();
+		Id bob = Id.random();
+		Id carol = Id.random();
+		Id dave = Id.random();
+		Id outgoingMessageId = Id.random();
+		Id resentMessageId = Id.random();
+		Id incomingAcceptMessageId = Id.random();
+
+		// Outgoing request to bob; two incoming unaccepted requests (carol, dave) sharing bob's messageId
+		// must insert without unique-constraint failure and must never match receipt queries.
+		PhotonFriendRequest outgoing = new PhotonFriendRequest(bob, self, "hello bob", 1000, 1500, outgoingMessageId);
+		PhotonFriendRequest incomingCarol = new PhotonFriendRequest(carol, carol, "from carol", 2000, 2000, outgoingMessageId);
+		PhotonFriendRequest incomingDave = new PhotonFriendRequest(dave, dave, "from dave", 2500, 2500, outgoingMessageId);
+
+		repo.putFriendRequest(outgoing)
+				.compose(v -> repo.putFriendRequest(incomingCarol))
+				.compose(v -> repo.putFriendRequest(incomingDave))
+				.compose(v -> repo.getFriendRequestUserIdByMessageId(outgoingMessageId))
+				.compose(found -> {
+					context.verify(() -> assertEquals(bob, found));
+					return repo.updateFriendRequestDeliveryStatus(outgoingMessageId, DeliveryStatus.DELIVERED, null, 3000L);
+				})
+				.compose(updatedUser -> {
+					context.verify(() -> assertEquals(bob, updatedUser));
+					return Future.all(repo.getFriendRequest(bob), repo.getFriendRequest(carol), repo.getFriendRequest(dave));
+				})
+				.compose(cf -> {
+					FriendRequest bobFr = cf.resultAt(0);
+					FriendRequest carolFr = cf.resultAt(1);
+					FriendRequest daveFr = cf.resultAt(2);
+					context.verify(() -> {
+						assertEquals(DeliveryStatus.DELIVERED, bobFr.getDeliveryStatus());
+						assertNull(bobFr.getDeliveryReason());
+						assertEquals(3000L, bobFr.getDeliveryAt());
+						assertEquals(1500L, bobFr.getUpdatedAt(), "delivery receipt must not change updatedAt");
+						assertEquals(DeliveryStatus.UNDELIVERED, carolFr.getDeliveryStatus());
+						assertEquals(0L, carolFr.getDeliveryAt());
+						assertEquals(DeliveryStatus.UNDELIVERED, daveFr.getDeliveryStatus());
+						assertEquals(0L, daveFr.getDeliveryAt());
+					});
+					// Receiver-of-accept update with wrong expectedMessageId does not apply.
+					return repo.updateFriendRequestAccepted(bob, Id.random(), 4000L, 4000L);
+				})
+				.compose(mismatched -> {
+					context.verify(() -> assertFalse(mismatched));
+					// Receiver-of-accept update with matching expectedMessageId preserves outgoing messageId and delivery status.
+					return repo.updateFriendRequestAccepted(bob, outgoingMessageId, 4000L, 4000L);
+				})
+				.compose(updated -> {
+					context.verify(() -> assertTrue(updated));
+					// Already-accepted row rejects a duplicate accept update.
+					return repo.updateFriendRequestAccepted(bob, outgoingMessageId, 4500L, 4500L);
+				})
+				.compose(duplicate -> {
+					context.verify(() -> assertFalse(duplicate));
+					return repo.getFriendRequest(bob);
+				})
+				.compose(bobAccepted -> {
+					context.verify(() -> {
+						assertTrue(bobAccepted.isAccepted());
+						assertEquals(4000L, bobAccepted.getAcceptedAt());
+						assertEquals(4000L, bobAccepted.getUpdatedAt());
+						assertEquals(outgoingMessageId, bobAccepted.getMessageId());
+						assertEquals(DeliveryStatus.DELIVERED, bobAccepted.getDeliveryStatus());
+						assertEquals(3000L, bobAccepted.getDeliveryAt());
+					});
+					// Resend replaces messageId and resets delivery fields; stale receipt is ignored.
+					return repo.putFriendRequest(new PhotonFriendRequest(bob, self, "resend", 5000L, 5000L, resentMessageId));
+				})
+				.compose(v -> repo.updateFriendRequestDeliveryStatus(outgoingMessageId, DeliveryStatus.EXPIRED, "stale", 6000L))
+				.compose(stale -> {
+					context.verify(() -> assertNull(stale));
+					return repo.getFriendRequest(bob);
+				})
+				.compose(bobResent -> {
+					context.verify(() -> {
+						assertEquals(resentMessageId, bobResent.getMessageId());
+						assertEquals(DeliveryStatus.UNDELIVERED, bobResent.getDeliveryStatus());
+						assertEquals(0L, bobResent.getDeliveryAt());
+					});
+					// Sender-of-accept update with mismatched expectedMessageId does not mutate carol's row.
+					return repo.updateFriendRequestAccepted(carol, Id.random(), 7000L, 7000L, incomingAcceptMessageId);
+				})
+				.compose(mismatchedCarol -> {
+					context.verify(() -> assertFalse(mismatchedCarol));
+					// Sender-of-accept update on incoming request sets accept messageId and enables receipt tracking.
+					return repo.updateFriendRequestAccepted(carol, outgoingMessageId, 7000L, 7000L, incomingAcceptMessageId);
+				})
+				.compose(updatedCarolAccept -> {
+					context.verify(() -> assertTrue(updatedCarolAccept));
+					return repo.getFriendRequestUserIdByMessageId(incomingAcceptMessageId);
+				})
+				.compose(foundCarol -> {
+					context.verify(() -> assertEquals(carol, foundCarol));
+					return repo.updateFriendRequestDeliveryStatus(incomingAcceptMessageId, DeliveryStatus.FEDERATION_REFUSED, "refused", 8000L);
+				})
+				.compose(updatedCarol -> {
+					context.verify(() -> assertEquals(carol, updatedCarol));
+					return repo.getFriendRequest(carol);
+				})
+				.onComplete(context.succeeding(carolFr -> {
+					context.verify(() -> {
+						assertTrue(carolFr.isAccepted());
+						assertEquals(7000L, carolFr.getAcceptedAt());
+						assertEquals(7000L, carolFr.getUpdatedAt());
+						assertEquals(incomingAcceptMessageId, carolFr.getMessageId());
+						assertEquals(DeliveryStatus.FEDERATION_REFUSED, carolFr.getDeliveryStatus());
+						assertEquals("refused", carolFr.getDeliveryReason());
+						assertEquals(8000L, carolFr.getDeliveryAt());
+					});
+					context.completeNow();
+				}));
+	}
+
+	static Stream<Arguments> migrationBackends() {
+		if (pgServer != null)
+			return Stream.of(Arguments.of("sqlite", false), Arguments.of("sqlite", true),
+					Arguments.of("postgres", false), Arguments.of("postgres", true));
+		return Stream.of(Arguments.of("sqlite", false), Arguments.of("sqlite", true));
+	}
+
+	@ParameterizedTest(name = "{0}, empty={1}")
+	@MethodSource("migrationBackends")
+	void friendRequestMigrationBackfillsNonNullMessageIds(String backend, boolean empty, Vertx vertx,
+			@TempDir Path directory) throws Exception {
+		Path legacyScripts = Files.createDirectories(directory.resolve("legacy-" + backend + "-" + empty));
+		for (String script : List.of("1_initial_schema.sql", "2_delivery_failures.sql")) {
+			try (InputStream in = getClass().getResourceAsStream("/io/bosonnetwork/photonmessaging/db/" + backend + "/" + script)) {
+				Files.copy(in, legacyScripts.resolve(script));
+			}
+		}
+
+		String schema = empty ? "fr_mig_empty" : "fr_mig_populated";
+		Id alice = Id.random();
+		Id bob = Id.random();
+		Id self = Id.random();
+
+		DatabaseStore legacyStore = createMigrationStore(backend, directory, schema, legacyScripts);
+		try {
+			assertEquals(2, await(legacyStore.open(vertx)));
+			if (!empty) {
+				await(legacyStore.withTransaction(c -> SqlTemplate.forUpdate(c, """
+						INSERT INTO friend_requests (id, initiator, hello, created_at, updated_at, accepted, accepted_at)
+						VALUES (#{id}, #{initiator}, #{hello}, #{createdAt}, #{updatedAt}, #{accepted}, #{acceptedAt})
+						""").execute(Map.of(
+						"id", alice.bytesUnsafe(), "initiator", alice.bytesUnsafe(), "hello", "hi from alice",
+						"createdAt", 1000L, "updatedAt", 1000L, "accepted", false, "acceptedAt", 0L))
+						.compose(r -> SqlTemplate.forUpdate(c, """
+								INSERT INTO friend_requests (id, initiator, hello, created_at, updated_at, accepted, accepted_at)
+								VALUES (#{id}, #{initiator}, #{hello}, #{createdAt}, #{updatedAt}, #{accepted}, #{acceptedAt})
+								""").execute(Map.of(
+								"id", bob.bytesUnsafe(), "initiator", self.bytesUnsafe(), "hello", "hi bob",
+								"createdAt", 2000L, "updatedAt", 2000L, "accepted", true, "acceptedAt", 2500L)))
+						.<Void>mapEmpty()));
+			}
+		} finally {
+			await(legacyStore.close());
+		}
+
+		DatabaseStore migratedStore = createMigrationStore(backend, directory, schema, null);
+		Id migratedAliceId = null;
+		Id migratedBobId = null;
+		try {
+			assertEquals(3, await(migratedStore.open(vertx)));
+			MessagingRepository migratedRepo = new MessagingRepository(migratedStore);
+			List<FriendRequest> rows = await(migratedRepo.getFriendRequests());
+			if (empty) {
+				assertTrue(rows.isEmpty());
+			} else {
+				assertEquals(2, rows.size());
+				FriendRequest restoredAlice = await(migratedRepo.getFriendRequest(alice));
+				FriendRequest restoredBob = await(migratedRepo.getFriendRequest(bob));
+				assertNotNull(restoredAlice);
+				assertNotNull(restoredBob);
+				assertNotNull(restoredAlice.getMessageId());
+				assertNotNull(restoredBob.getMessageId());
+				assertNotEquals(restoredAlice.getMessageId(), restoredBob.getMessageId());
+				assertEquals("hi from alice", restoredAlice.getHello());
+				assertEquals(DeliveryStatus.UNDELIVERED, restoredAlice.getDeliveryStatus());
+				assertNull(restoredAlice.getDeliveryReason());
+				assertEquals(0L, restoredAlice.getDeliveryAt());
+				assertTrue(restoredBob.isAccepted());
+				assertEquals(2500L, restoredBob.getAcceptedAt());
+				assertEquals(DeliveryStatus.UNDELIVERED, restoredBob.getDeliveryStatus());
+				assertNull(restoredBob.getDeliveryReason());
+				assertEquals(0L, restoredBob.getDeliveryAt());
+				migratedAliceId = restoredAlice.getMessageId();
+				migratedBobId = restoredBob.getMessageId();
+			}
+			// NULL message_id must be rejected by the NOT NULL constraint.
+			ExecutionException nullError = assertThrows(ExecutionException.class, () -> await(
+					migratedStore.withTransaction(c -> SqlTemplate.forUpdate(c, """
+							INSERT INTO friend_requests (id, initiator, hello, created_at, updated_at, accepted, accepted_at, message_id)
+							VALUES (#{id}, #{initiator}, 'bad', 3000, 3000, FALSE, 0, NULL)
+							""").execute(Map.of("id", Id.random().bytesUnsafe(), "initiator", self.bytesUnsafe())).<Void>mapEmpty())));
+			assertNotNull(nullError.getCause());
+		} finally {
+			await(migratedStore.close());
+		}
+
+		if (!empty) {
+			DatabaseStore reopened = createMigrationStore(backend, directory, schema, null);
+			try {
+				assertEquals(3, await(reopened.open(vertx)));
+				MessagingRepository reopenedRepo = new MessagingRepository(reopened);
+				assertEquals(migratedAliceId, await(reopenedRepo.getFriendRequest(alice)).getMessageId());
+				assertEquals(migratedBobId, await(reopenedRepo.getFriendRequest(bob)).getMessageId());
+			} finally {
+				await(reopened.close());
+			}
+		}
+	}
+
+	private DatabaseStore createMigrationStore(String backend, Path directory, String schema, Path scripts) {
+		if (backend.equals("postgres")) {
+			if (scripts == null)
+				return new PostgresDatabase(pgServer.getDatabaseUri(), 1, schema);
+			return new PostgresDatabase(pgServer.getDatabaseUri(), 1, schema) {
+				@Override
+				protected Path getMigrationPath() {
+					return scripts;
+				}
+			};
+		}
+		String uri = SqliteDatabase.CONNECTION_URI_PREFIX + directory.resolve(schema + ".db");
+		if (scripts == null)
+			return new SqliteDatabase(uri, 1);
+		return new SqliteDatabase(uri, 1) {
+			@Override
+			protected Path getMigrationPath() {
+				return scripts;
+			}
+		};
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("databaseProvider")
+	@Timeout(value = 10, timeUnit = TimeUnit.SECONDS)
 	void testFriendRequestListAndRemoval(String name, MessagingRepository repo, VertxTestContext context) {
 		Id initiatorId = Id.random();
 		List<Id> ids = List.of(Id.random(), Id.random(), Id.random(), Id.random());
 		List<Future<Void>> puts = new ArrayList<>();
 		for (int i = 0; i < ids.size(); i++)
-			puts.add(repo.putFriendRequest(new PhotonFriendRequest(ids.get(i), initiatorId, "Hello #" + i, 1000L * (i + 1), 0)));
+			puts.add(repo.putFriendRequest(new PhotonFriendRequest(ids.get(i), initiatorId, "Hello #" + i, 1000L * (i + 1), 0, Id.random())));
 
 		Future.all(puts)
 				.compose(v -> repo.getFriendRequests())

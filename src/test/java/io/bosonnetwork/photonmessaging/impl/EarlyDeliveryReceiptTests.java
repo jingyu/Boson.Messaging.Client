@@ -37,9 +37,11 @@ import io.bosonnetwork.Id;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.photonmessaging.Configuration;
 import io.bosonnetwork.photonmessaging.DeliveryStatus;
+import io.bosonnetwork.photonmessaging.FriendRequestListener;
 import io.bosonnetwork.photonmessaging.Message;
 import io.bosonnetwork.photonmessaging.MessageDeliveryReceipt;
 import io.bosonnetwork.photonmessaging.MessageListener;
+import io.bosonnetwork.photonmessaging.MessagingStore.StoredFriendRequest;
 import io.bosonnetwork.photonmessaging.MessagingStore.StoredMessage;
 import io.bosonnetwork.photonmessaging.impl.database.SqliteDatabase;
 import io.bosonnetwork.vertx.VertxContext;
@@ -68,17 +70,28 @@ class EarlyDeliveryReceiptTests {
 	private Context listenerContext;
 	private Context updateContext;
 	private final List<MessageDeliveryReceipt> received = new ArrayList<>();
+	private final List<Id> friendReceiptUsers = new ArrayList<>();
+	private final List<MessageDeliveryReceipt> friendReceipts = new ArrayList<>();
+	private final List<Id> friendAcceptedUsers = new ArrayList<>();
 	private Id delayedMessage;
 	private Promise<Boolean> lookup;
+	private Id delayedFriendMessage;
+	private Promise<Id> friendLookup;
+	private Id delayedContact;
+	private Promise<Void> contactGate;
 	private boolean failUpdate;
+	private boolean failFriendUpdate;
 	private boolean failPut;
 	private boolean foreignPutCompletion;
 	private Promise<Void> putGate;
+	private Promise<Void> friendPutGate;
 	private final List<String> events = new ArrayList<>();
 	private int updates;
+	private int friendUpdates;
 
 	private final Promise<Void> receiptNotified = Promise.promise();
 	private final Promise<Void> sentNotified = Promise.promise();
+	private final Promise<Void> friendReceiptNotified = Promise.promise();
 
 	@BeforeEach
 	void setUp(Vertx vertx, VertxTestContext context) {
@@ -107,6 +120,37 @@ class EarlyDeliveryReceiptTests {
 				return failUpdate ? Future.failedFuture("status write failed") :
 						super.updateMessageDeliveryStatus(id, status, reason, date);
 			}
+
+			@Override
+			public Future<Void> putFriendRequest(StoredFriendRequest request) {
+				Future<Void> stored = friendPutGate == null ? super.putFriendRequest(request) :
+						friendPutGate.future().compose(v -> super.putFriendRequest(request));
+				if (!foreignPutCompletion)
+					return stored;
+				Promise<Void> completed = Promise.promise();
+				stored.onComplete(ar -> CompletableFuture.runAsync(() -> completed.handle(ar)));
+				return completed.future();
+			}
+
+			@Override
+			public Future<Id> getFriendRequestUserIdByMessageId(Id id) {
+				return id.equals(delayedFriendMessage) ? friendLookup.future() : super.getFriendRequestUserIdByMessageId(id);
+			}
+
+			@Override
+			public Future<Id> updateFriendRequestDeliveryStatus(Id id, DeliveryStatus status, String reason, long date) {
+				friendUpdates++;
+				updateContext = Vertx.currentContext();
+				return failFriendUpdate ? Future.failedFuture("friend status write failed") :
+						super.updateFriendRequestDeliveryStatus(id, status, reason, date);
+			}
+
+			@Override
+			public Future<io.bosonnetwork.photonmessaging.MessagingStore.StoredContact> getContact(Id contactId) {
+				if (contactId.equals(delayedContact) && contactGate != null)
+					return contactGate.future().compose(v -> super.getContact(contactId));
+				return super.getContact(contactId);
+			}
 		};
 		Configuration config = Configuration.builder().userKey(Signature.KeyPair.random())
 				.deviceKey(Signature.KeyPair.random())
@@ -131,6 +175,24 @@ class EarlyDeliveryReceiptTests {
 					receiptNotified.tryComplete();
 				}
 			});
+			client.addFriendRequestListener(new FriendRequestListener() {
+				@Override
+				public void onFriendRequest(Id userId, String hello) {
+				}
+
+				@Override
+				public void onFriendRequestAccepted(Id userId) {
+					friendAcceptedUsers.add(userId);
+				}
+
+				@Override
+				public void onFriendRequestDeliveryReceipt(Id userId, MessageDeliveryReceipt receipt) {
+					friendReceiptUsers.add(userId);
+					friendReceipts.add(receipt);
+					events.add(Vertx.currentContext() == listenerContext ? "friend-receipt" : "foreign-friend-receipt");
+					friendReceiptNotified.tryComplete();
+				}
+			});
 			run(() -> store.open(vertx).mapEmpty()).onComplete(context.succeedingThenComplete());
 		});
 	}
@@ -150,6 +212,10 @@ class EarlyDeliveryReceiptTests {
 
 	private Future<Void> awaitSent() {
 		return Future.fromCompletionStage(sentNotified.future().toCompletionStage(), clientContext);
+	}
+
+	private Future<Void> awaitFriendReceipt() {
+		return Future.fromCompletionStage(friendReceiptNotified.future().toCompletionStage(), clientContext);
 	}
 
 	private Future<Void> drainListeners() {
@@ -379,6 +445,277 @@ class EarlyDeliveryReceiptTests {
 				.compose(v -> store.open(vertx)).compose(v -> store.putMessage(row(id)))
 				.compose(rid -> client.applyCachedDeliveryReceipt(id)).map(v -> {
 					context.verify(() -> { assertEquals(0, updates); assertTrue(received.isEmpty()); });
+					return (Void) null;
+				})).onComplete(context.succeedingThenComplete());
+	}
+
+	private Future<Void> outboxHandshake(Id id, Id recipient, Handshake handshake) {
+		BytesMessage message = new BytesMessage(id, recipient, Message.Type.HANDSHAKE_MESSAGE, handshake.getTimestamp(),
+				handshake.serialize());
+		message.setFrom(client.getUserId());
+		message.setConversationId(recipient);
+		try {
+			java.lang.reflect.Method method = PhotonMessagingClient.class.getDeclaredMethod("processingOutboxMessage", BytesMessage.class);
+			method.setAccessible(true);
+			@SuppressWarnings("unchecked") Future<Void> result = (Future<Void>) method.invoke(client, message);
+			return result;
+		} catch (Exception e) { return Future.failedFuture(e); }
+	}
+
+	@Test
+	void pendingFriendRequestOutboxWriteAppliesCachedReceiptOnRegistrationContext(VertxTestContext context) {
+		Id messageId = Id.random();
+		Id recipient = Id.random();
+		friendPutGate = Promise.promise();
+		foreignPutCompletion = true;
+		run(() -> {
+			Future<Void> writing = outboxHandshake(messageId, recipient, Handshake.friendRequest("hello", 100L));
+			return client.processDeliveryReceipt(receipt(messageId)).compose(v -> {
+				context.verify(() -> { assertFalse(writing.isComplete()); assertTrue(events.isEmpty()); });
+				friendPutGate.complete();
+				return writing;
+			}).compose(v -> awaitFriendReceipt()).compose(v -> store.getFriendRequest(recipient)).map(saved -> {
+				context.verify(() -> {
+					assertSame(clientContext, updateContext);
+					assertEquals(messageId, saved.messageId());
+					assertEquals(DeliveryStatus.RECIPIENT_UNKNOWN, saved.deliveryStatus());
+					assertEquals(123L, saved.deliveryAt());
+					assertEquals(List.of("friend-receipt"), events);
+					assertEquals(List.of(recipient), friendReceiptUsers);
+					assertTrue(received.isEmpty());
+				});
+				return (Void) null;
+			});
+		}).onComplete(context.succeedingThenComplete());
+	}
+
+	@Test
+	void earlyReceiptForFriendRequestAcceptOutboxAppliesOnceAndUpdatesAcceptState(VertxTestContext context) {
+		Id peer = Id.random();
+		Id incomingId = Id.random();
+		Id acceptId = Id.random();
+		StoredFriendRequest incoming = new StoredFriendRequest(peer, peer, "hi", 100L, 100L, false, 0L,
+				incomingId, DeliveryStatus.UNDELIVERED, null, 0L);
+		run(() -> store.putFriendRequest(incoming)
+				.compose(v -> client.processDeliveryReceipt(new MessageDeliveryReceipt(acceptId, DeliveryStatus.FEDERATION_REFUSED, "refused", 456L)))
+				.compose(v -> {
+					context.verify(() -> { assertEquals(0, friendUpdates); assertTrue(friendReceipts.isEmpty()); });
+					return outboxHandshake(acceptId, peer, Handshake.friendRequestAccept(new byte[64], 200L));
+				})
+				.compose(v -> awaitFriendReceipt())
+				.compose(v -> store.getFriendRequest(peer)).map(saved -> {
+					context.verify(() -> {
+						assertTrue(saved.accepted());
+						assertEquals(acceptId, saved.messageId());
+						assertEquals(DeliveryStatus.FEDERATION_REFUSED, saved.deliveryStatus());
+						assertEquals("refused", saved.deliveryReason());
+						assertEquals(456L, saved.deliveryAt());
+						assertEquals(1, friendUpdates);
+						assertEquals(List.of(peer), friendReceiptUsers);
+						assertTrue(received.isEmpty());
+					});
+					return (Void) null;
+				})).onComplete(context.succeedingThenComplete());
+	}
+
+	@Test
+	void selfOriginatedHandshakeOutboxDoesNotConsumeEarlyAcceptReceiptBeforePubackPersistence(VertxTestContext context) {
+		Id peer = Id.random();
+		long now = 500L;
+		Id acceptId = DeviceOriginated.generateId(client.getDeviceId(), now);
+		Id incomingId = Id.random();
+		StoredFriendRequest incoming = new StoredFriendRequest(peer, peer, "hi", 100L, 100L, false, 0L,
+				incomingId, DeliveryStatus.UNDELIVERED, null, 0L);
+		run(() -> store.putFriendRequest(incoming)
+				.compose(v -> client.processDeliveryReceipt(new MessageDeliveryReceipt(acceptId, DeliveryStatus.DELIVERED, null, 600L)))
+				.compose(v -> outboxHandshake(acceptId, peer, Handshake.friendRequestAccept(new byte[64], now)))
+				.compose(v -> drainListeners())
+				.compose(v -> {
+					context.verify(() -> {
+						assertEquals(0, friendUpdates);
+						assertTrue(friendReceipts.isEmpty());
+					});
+					return store.updateFriendRequestAccepted(peer, incomingId, 550L, 550L, acceptId)
+							.compose(updated -> {
+								context.verify(() -> assertTrue(updated));
+								return client.applyCachedFriendRequestDeliveryReceipt(acceptId, peer);
+							});
+				})
+				.compose(v -> awaitFriendReceipt())
+				.compose(v -> store.getFriendRequest(peer)).map(saved -> {
+					context.verify(() -> {
+						assertTrue(saved.accepted());
+						assertEquals(acceptId, saved.messageId());
+						assertEquals(DeliveryStatus.DELIVERED, saved.deliveryStatus());
+						assertEquals(600L, saved.deliveryAt());
+						assertEquals(1, friendUpdates);
+					});
+					return (Void) null;
+				})).onComplete(context.succeedingThenComplete());
+	}
+
+	@Test
+	void failedFriendRequestStatusWriteStillNotifiesUsingLookupUserId(VertxTestContext context) {
+		Id peer = Id.random();
+		Id messageId = Id.random();
+		failFriendUpdate = true;
+		StoredFriendRequest outgoing = new StoredFriendRequest(peer, client.getUserId(), "hi", 100L, 100L, false, 0L,
+				messageId, DeliveryStatus.UNDELIVERED, null, 0L);
+		run(() -> store.putFriendRequest(outgoing)
+				.compose(v -> client.processDeliveryReceipt(receipt(messageId)))
+				.compose(v -> Future.<Void>failedFuture("expected friend status write failure"), e -> Future.succeededFuture())
+				.compose(v -> awaitFriendReceipt())
+				.compose(v -> client.applyCachedFriendRequestDeliveryReceipt(messageId, peer))
+				.compose(v -> drainListeners())
+				.compose(v -> store.getFriendRequest(peer)).map(saved -> {
+					context.verify(() -> {
+						assertEquals(1, friendUpdates);
+						assertEquals(List.of(peer), friendReceiptUsers);
+						assertEquals(1, friendReceipts.size());
+						assertEquals(DeliveryStatus.UNDELIVERED, saved.deliveryStatus());
+					});
+					return (Void) null;
+				})).onComplete(context.succeedingThenComplete());
+	}
+
+	@Test
+	void supersededFriendRequestDuringLookupDoesNotDispatchStaleReceipt(VertxTestContext context) {
+		Id peer = Id.random();
+		Id oldMessageId = Id.random();
+		Id newMessageId = Id.random();
+		delayedFriendMessage = oldMessageId;
+		friendLookup = Promise.promise();
+		StoredFriendRequest first = new StoredFriendRequest(peer, client.getUserId(), "first", 100L, 100L, false, 0L,
+				oldMessageId, DeliveryStatus.UNDELIVERED, null, 0L);
+		StoredFriendRequest resent = new StoredFriendRequest(peer, client.getUserId(), "second", 200L, 200L, false, 0L,
+				newMessageId, DeliveryStatus.UNDELIVERED, null, 0L);
+		run(() -> store.putFriendRequest(first).compose(v -> {
+			Future<Void> processing = client.processDeliveryReceipt(receipt(oldMessageId));
+			return store.putFriendRequest(resent).compose(vv -> {
+				friendLookup.complete(peer);
+				return processing;
+			});
+		}).compose(v -> drainListeners()).compose(v -> store.getFriendRequest(peer)).map(saved -> {
+			context.verify(() -> {
+				assertEquals(1, friendUpdates);
+				assertTrue(friendReceipts.isEmpty());
+				assertEquals(newMessageId, saved.messageId());
+				assertEquals(DeliveryStatus.UNDELIVERED, saved.deliveryStatus());
+				assertEquals(0L, saved.deliveryAt());
+			});
+			return (Void) null;
+		})).onComplete(context.succeedingThenComplete());
+	}
+
+	@Test
+	void lateMissingFriendRequestLookupCannotDoubleApplyReceipt(VertxTestContext context) {
+		Id peer = Id.random();
+		Id messageId = Id.random();
+		delayedFriendMessage = messageId;
+		friendLookup = Promise.promise();
+		StoredFriendRequest outgoing = new StoredFriendRequest(peer, client.getUserId(), "hi", 100L, 100L, false, 0L,
+				messageId, DeliveryStatus.UNDELIVERED, null, 0L);
+		run(() -> {
+			Future<Void> first = client.processDeliveryReceipt(receipt(messageId));
+			return store.putFriendRequest(outgoing)
+					.compose(v -> client.applyCachedFriendRequestDeliveryReceipt(messageId, peer))
+					.compose(v -> awaitFriendReceipt()).compose(v -> {
+						context.verify(() -> {
+							assertFalse(first.isComplete());
+							assertEquals(1, friendReceipts.size());
+						});
+						friendLookup.complete(null);
+						return first;
+					}).compose(v -> client.applyCachedFriendRequestDeliveryReceipt(messageId, peer))
+					.compose(v -> drainListeners()).map(v -> {
+						context.verify(() -> {
+							assertEquals(1, friendUpdates);
+							assertEquals(1, friendReceipts.size());
+						});
+						return (Void) null;
+					});
+		}).onComplete(context.succeedingThenComplete());
+	}
+
+	@Test
+	void duplicateOutboxFriendRequestEchoPreservesSavedReceiptWhileResendResets(VertxTestContext context) {
+		Id recipient = Id.random();
+		Id firstId = Id.random();
+		Id resendId = Id.random();
+		Handshake first = Handshake.friendRequest("hello", 100L);
+		Handshake resend = Handshake.friendRequest("hello again", 200L);
+		run(() -> outboxHandshake(firstId, recipient, first)
+				.compose(v -> client.processDeliveryReceipt(new MessageDeliveryReceipt(firstId, DeliveryStatus.DELIVERED, null, 150L)))
+				.compose(v -> awaitFriendReceipt())
+				// Replay of the exact same outbox envelope must preserve the saved receipt.
+				.compose(v -> outboxHandshake(firstId, recipient, first))
+				.compose(v -> store.getFriendRequest(recipient))
+				.compose(afterReplay -> {
+					context.verify(() -> {
+						assertEquals(firstId, afterReplay.messageId());
+						assertEquals(DeliveryStatus.DELIVERED, afterReplay.deliveryStatus());
+						assertEquals(150L, afterReplay.deliveryAt());
+					});
+					// Resend with a new messageId replaces the row and resets delivery fields.
+					return outboxHandshake(resendId, recipient, resend);
+				})
+				.compose(v -> store.getFriendRequest(recipient))
+				.map(afterResend -> {
+					context.verify(() -> {
+						assertEquals(resendId, afterResend.messageId());
+						assertEquals("hello again", afterResend.hello());
+						assertEquals(DeliveryStatus.UNDELIVERED, afterResend.deliveryStatus());
+						assertEquals(0L, afterResend.deliveryAt());
+					});
+					return (Void) null;
+				})).onComplete(context.succeedingThenComplete());
+	}
+
+	@Test
+	void delayedIncomingAcceptDoesNotModifyReplacementRequestOrAddContact(VertxTestContext context) {
+		Id peer = Id.random();
+		Id originalId = Id.random();
+		Id replacementId = Id.random();
+		delayedContact = peer;
+		contactGate = Promise.promise();
+		StoredFriendRequest original = new StoredFriendRequest(peer, client.getUserId(), "first", 100L, 100L, false, 0L,
+				originalId, DeliveryStatus.DELIVERED, null, 120L);
+		StoredFriendRequest replacement = new StoredFriendRequest(peer, client.getUserId(), "second", 200L, 200L, false, 0L,
+				replacementId, DeliveryStatus.UNDELIVERED, null, 0L);
+
+		Handshake accept = Handshake.friendRequestAccept(new byte[Signature.PrivateKey.BYTES], 150L);
+		accept.setFrom(peer);
+
+		run(() -> store.putFriendRequest(original).compose(v -> {
+			Future<Void> processing;
+			try {
+				java.lang.reflect.Method method = PhotonMessagingClient.class.getDeclaredMethod("processHandshake",
+						Id.class, Handshake.class);
+				method.setAccessible(true);
+				@SuppressWarnings("unchecked")
+				Future<Void> f = (Future<Void>) method.invoke(client, Id.random(), accept);
+				processing = f;
+			} catch (Exception e) {
+				return Future.failedFuture(e);
+			}
+			// While contact(peer) is in flight, a resend replaces the friend request row.
+			return store.putFriendRequest(replacement).compose(vv -> {
+				contactGate.complete();
+				return processing;
+			});
+		}).compose(v -> drainListeners())
+				.compose(v -> Future.all(store.getFriendRequest(peer), store.getContact(peer)))
+				.map(cf -> {
+					StoredFriendRequest saved = cf.resultAt(0);
+					Object contact = cf.resultAt(1);
+					context.verify(() -> {
+						assertFalse(saved.accepted());
+						assertEquals(replacementId, saved.messageId());
+						assertEquals("second", saved.hello());
+						assertEquals(DeliveryStatus.UNDELIVERED, saved.deliveryStatus());
+						assertNull(contact);
+						assertTrue(friendAcceptedUsers.isEmpty());
+					});
 					return (Void) null;
 				})).onComplete(context.succeedingThenComplete());
 	}

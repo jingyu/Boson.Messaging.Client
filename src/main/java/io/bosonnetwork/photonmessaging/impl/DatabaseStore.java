@@ -509,6 +509,65 @@ public abstract class DatabaseStore implements VertxDatabase, MessagingStore {
 	}
 
 	@Override
+	public Future<@Nullable Id> getFriendRequestUserIdByMessageId(Id messageId) {
+		return withConnection(c ->
+				forQuery(c, getDialect().selectFriendRequestUserIdByMessageId())
+						.execute(Map.of("messageId", messageId.bytesUnsafe()))
+						.<@Nullable Id>map(rows -> findUnique(rows, row -> Objects.requireNonNull(getId(row, "id"))))
+		).recover(e -> {
+			getLogger().error("Failed to look up friend request by message id {}", messageId, e);
+			return Future.failedFuture(new RepositoryException(e));
+		}).<@Nullable Id>map(id -> id);
+	}
+
+	@Override
+	public Future<@Nullable Id> updateFriendRequestDeliveryStatus(Id messageId, DeliveryStatus status,
+																  @Nullable String deliveryReason, long deliveryAt) {
+		Map<String, Object> params = new HashMap<>();
+		params.put("messageId", messageId.bytesUnsafe());
+		params.put("deliveryStatus", status.value());
+		params.put("deliveryReason", deliveryReason);
+		params.put("deliveryAt", deliveryAt);
+
+		return withTransaction(c ->
+				forQuery(c, getDialect().updateFriendRequestDeliveryStatus())
+						.execute(params)
+						.<@Nullable Id>map(rows -> findUnique(rows, row -> Objects.requireNonNull(getId(row, "id"))))
+		).recover(e -> {
+			getLogger().error("Failed to update friend request delivery status for {}", messageId, e);
+			return Future.failedFuture(new RepositoryException(e));
+		}).<@Nullable Id>map(id -> id);
+	}
+
+	@Override
+	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, long acceptedAt, long updatedAt) {
+		return withTransaction(c ->
+				forUpdate(c, getDialect().updateFriendRequestAccepted())
+						.execute(Map.of("id", userId.bytesUnsafe(), "expectedMessageId", expectedMessageId.bytesUnsafe(),
+								"acceptedAt", acceptedAt, "updatedAt", updatedAt))
+						.map(this::hasAffectedRows)
+		).recover(e -> {
+			getLogger().error("Failed to mark friend request accepted for {}", userId, e);
+			return Future.failedFuture(new RepositoryException(e));
+		});
+	}
+
+	@Override
+	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, long acceptedAt, long updatedAt,
+													   Id acceptMessageId) {
+		return withTransaction(c ->
+				forUpdate(c, getDialect().updateFriendRequestAcceptedWithMessageId())
+						.execute(Map.of("id", userId.bytesUnsafe(), "expectedMessageId", expectedMessageId.bytesUnsafe(),
+								"acceptedAt", acceptedAt, "updatedAt", updatedAt,
+								"messageId", acceptMessageId.bytesUnsafe()))
+						.map(this::hasAffectedRows)
+		).recover(e -> {
+			getLogger().error("Failed to mark friend request accepted with message id for {}", userId, e);
+			return Future.failedFuture(new RepositoryException(e));
+		});
+	}
+
+	@Override
 	public Future<List<StoredFriendRequest>> getFriendRequests() {
 		return withConnection(c ->
 				forQuery(c, getDialect().selectAllFriendRequests())
@@ -805,6 +864,10 @@ public abstract class DatabaseStore implements VertxDatabase, MessagingStore {
 		params.put("updatedAt", request.updatedAt());
 		params.put("accepted", request.accepted());
 		params.put("acceptedAt", request.acceptedAt());
+		params.put("messageId", request.messageId().bytesUnsafe());
+		params.put("deliveryStatus", request.deliveryStatus().value());
+		params.put("deliveryReason", request.deliveryReason());
+		params.put("deliveryAt", request.deliveryAt());
 		return params;
 	}
 
@@ -816,8 +879,14 @@ public abstract class DatabaseStore implements VertxDatabase, MessagingStore {
 		long updatedAt = row.getLong("updated_at");
 		boolean accepted = getBoolean(row, "accepted");
 		long acceptedAt = row.getLong("accepted_at");
+		Id messageId = Objects.requireNonNull(getId(row, "message_id"));
+		int status = row.getInteger("delivery_status");
+		DeliveryStatus deliveryStatus = DeliveryStatus.valueOf(status);
+		String deliveryReason = row.getString("delivery_reason");
+		long deliveryAt = row.getLong("delivery_at");
 
-		return new StoredFriendRequest(userId, initiatorId, hello, createdAt, updatedAt, accepted, acceptedAt);
+		return new StoredFriendRequest(userId, initiatorId, hello, createdAt, updatedAt, accepted, acceptedAt,
+				messageId, deliveryStatus, deliveryReason, deliveryAt);
 	}
 
 	private Map<String, @Nullable Object> paramsFromContact(StoredContact contact) {

@@ -141,6 +141,24 @@ class MessagingRepository {
 		return store.getFriendRequest(userId).<@Nullable FriendRequest>map(r -> r == null ? null : toFriendRequest(r));
 	}
 
+	public Future<@Nullable Id> getFriendRequestUserIdByMessageId(Id messageId) {
+		return store.getFriendRequestUserIdByMessageId(messageId);
+	}
+
+	public Future<@Nullable Id> updateFriendRequestDeliveryStatus(Id messageId, DeliveryStatus status,
+																  @Nullable String reason, long deliveryAt) {
+		return store.updateFriendRequestDeliveryStatus(messageId, status, reason, deliveryAt);
+	}
+
+	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, long acceptedAt, long updatedAt) {
+		return store.updateFriendRequestAccepted(userId, expectedMessageId, acceptedAt, updatedAt);
+	}
+
+	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, long acceptedAt, long updatedAt,
+													   Id acceptMessageId) {
+		return store.updateFriendRequestAccepted(userId, expectedMessageId, acceptedAt, updatedAt, acceptMessageId);
+	}
+
 	public Future<List<FriendRequest>> getFriendRequests() {
 		return store.getFriendRequests()
 				.map(list -> list.stream().<FriendRequest>map(this::toFriendRequest).collect(Collectors.toList()));
@@ -342,7 +360,11 @@ class MessagingRepository {
 				request.getCreatedAt(),
 				request.getUpdatedAt(),
 				request.isAccepted(),
-				request.getAcceptedAt());
+				request.getAcceptedAt(),
+				request.getMessageId(),
+				request.getDeliveryStatus(),
+				request.getDeliveryReason(),
+				request.getDeliveryAt());
 	}
 
 	private StoredChannelMember toMemberRecord(Id channelId, Channel.Member member) {
@@ -394,7 +416,7 @@ class MessagingRepository {
 
 	private PhotonFriendRequest toFriendRequest(StoredFriendRequest r) {
 		return new PhotonFriendRequest(r.id(), r.initiator(), r.hello(), r.createdAt(), r.updatedAt(),
-				r.accepted(), r.acceptedAt());
+				r.accepted(), r.acceptedAt(), r.messageId(), r.deliveryStatus(), r.deliveryReason(), r.deliveryAt());
 	}
 
 	private ChannelMember toMember(StoredChannelMember r) {

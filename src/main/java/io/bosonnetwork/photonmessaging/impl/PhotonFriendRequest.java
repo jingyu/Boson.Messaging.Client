@@ -22,9 +22,12 @@
 
 package io.bosonnetwork.photonmessaging.impl;
 
+import java.util.Objects;
+
 import org.jspecify.annotations.Nullable;
 
 import io.bosonnetwork.Id;
+import io.bosonnetwork.photonmessaging.DeliveryStatus;
 import io.bosonnetwork.photonmessaging.FriendRequest;
 
 public class PhotonFriendRequest implements FriendRequest {
@@ -37,24 +40,41 @@ public class PhotonFriendRequest implements FriendRequest {
 	private long updatedAt;
 	private boolean accepted;
 	private long acceptedAt;
+	private Id messageId;
+	private DeliveryStatus deliveryStatus;
+	private @Nullable String deliveryReason;
+	private long deliveryAt;
 
-	protected PhotonFriendRequest(Id userId, Id initiatorId, @Nullable String hello) {
-		this(userId, initiatorId, hello, System.currentTimeMillis(), 0);
-	}
-
-	protected PhotonFriendRequest(Id userId, Id initiatorId, @Nullable String hello, long createdAt, long updatedAt) {
-		this(userId, initiatorId, hello, createdAt, updatedAt, false, 0);
+	protected PhotonFriendRequest(Id userId, Id initiatorId, @Nullable String hello, Id messageId) {
+		this(userId, initiatorId, hello, System.currentTimeMillis(), 0, messageId);
 	}
 
 	protected PhotonFriendRequest(Id userId, Id initiatorId, @Nullable String hello, long createdAt,
-	                              long updatedAt, boolean accepted, long acceptedAt) {
-		this.userId = userId;
-		this.initiatorId = initiatorId;
+	                              long updatedAt, Id messageId) {
+		this(userId, initiatorId, hello, createdAt, updatedAt, false, 0, messageId,
+				DeliveryStatus.UNDELIVERED, null, 0);
+	}
+
+	protected PhotonFriendRequest(Id userId, Id initiatorId, @Nullable String hello, long createdAt,
+	                              long updatedAt, boolean accepted, long acceptedAt, Id messageId) {
+		this(userId, initiatorId, hello, createdAt, updatedAt, accepted, acceptedAt, messageId,
+				DeliveryStatus.UNDELIVERED, null, 0);
+	}
+
+	protected PhotonFriendRequest(Id userId, Id initiatorId, @Nullable String hello, long createdAt,
+	                              long updatedAt, boolean accepted, long acceptedAt, Id messageId,
+	                              DeliveryStatus deliveryStatus, @Nullable String deliveryReason, long deliveryAt) {
+		this.userId = Objects.requireNonNull(userId, "userId");
+		this.initiatorId = Objects.requireNonNull(initiatorId, "initiatorId");
 		this.hello = hello;
 		this.createdAt = createdAt;
 		this.updatedAt = updatedAt != 0 ? updatedAt : createdAt;
 		this.accepted = accepted;
 		this.acceptedAt = acceptedAt;
+		this.messageId = Objects.requireNonNull(messageId, "messageId");
+		this.deliveryStatus = Objects.requireNonNull(deliveryStatus, "deliveryStatus");
+		this.deliveryReason = deliveryReason;
+		this.deliveryAt = deliveryAt;
 	}
 
 	/**
@@ -72,10 +92,12 @@ public class PhotonFriendRequest implements FriendRequest {
 	 * @param hello the greeting, if any.
 	 * @param sentAt the time the sender stamped on the request.
 	 * @param now this device's current time, the time it was received.
+	 * @param messageId the handshake message identifier.
 	 * @return the pending request.
 	 */
-	protected static PhotonFriendRequest received(Id userId, Id initiatorId, @Nullable String hello, long sentAt, long now) {
-		return new PhotonFriendRequest(userId, initiatorId, hello, notInTheFuture(sentAt, now), now);
+	protected static PhotonFriendRequest received(Id userId, Id initiatorId, @Nullable String hello,
+	                                              long sentAt, long now, Id messageId) {
+		return new PhotonFriendRequest(userId, initiatorId, hello, notInTheFuture(sentAt, now), now, messageId);
 	}
 
 	/**
@@ -121,6 +143,16 @@ public class PhotonFriendRequest implements FriendRequest {
 		updatedAt = timestamp;
 	}
 
+	protected void accept(long timestamp, Id acceptMessageId) {
+		accepted = true;
+		acceptedAt = timestamp;
+		updatedAt = timestamp;
+		messageId = Objects.requireNonNull(acceptMessageId, "acceptMessageId");
+		deliveryStatus = DeliveryStatus.UNDELIVERED;
+		deliveryReason = null;
+		deliveryAt = 0;
+	}
+
 	@Override
 	public boolean isExpired() {
 		return isExpiredAt(System.currentTimeMillis());
@@ -155,5 +187,25 @@ public class PhotonFriendRequest implements FriendRequest {
 	@Override
 	public long getUpdatedAt() {
 		return updatedAt;
+	}
+
+	@Override
+	public Id getMessageId() {
+		return messageId;
+	}
+
+	@Override
+	public DeliveryStatus getDeliveryStatus() {
+		return deliveryStatus;
+	}
+
+	@Override
+	public @Nullable String getDeliveryReason() {
+		return deliveryReason;
+	}
+
+	@Override
+	public long getDeliveryAt() {
+		return deliveryAt;
 	}
 }

@@ -132,9 +132,14 @@ public interface MessagingStore {
 	 * @param updatedAt the last update time, in milliseconds since the epoch
 	 * @param accepted whether the request has been accepted
 	 * @param acceptedAt the time the request was accepted, in milliseconds since the epoch
+	 * @param messageId the application-level handshake message id associated with the request
+	 * @param deliveryStatus the last known delivery status of the local user's outgoing handshake
+	 * @param deliveryReason the optional reason attached to the delivery receipt, or {@code null}
+	 * @param deliveryAt the service-generated delivery receipt timestamp, or {@code 0} if absent
 	 */
 	record StoredFriendRequest(Id id, Id initiator, @Nullable String hello, long createdAt, long updatedAt,
-							   boolean accepted, long acceptedAt) {
+							   boolean accepted, long acceptedAt, Id messageId, DeliveryStatus deliveryStatus,
+							   @Nullable String deliveryReason, long deliveryAt) {
 	}
 
 	/**
@@ -289,6 +294,63 @@ public interface MessagingStore {
 	 * @return a future with the friend request, or {@code null} if none exists
 	 */
 	Future<@Nullable StoredFriendRequest> getFriendRequest(Id userId);
+
+	/**
+	 * Looks up the user id of a tracked friend request (an outgoing request or an accepted request)
+	 * by its associated handshake message id.
+	 *
+	 * @param messageId the application-level handshake message id
+	 * @return a future with the matching user id, or {@code null} if no tracked request matches
+	 */
+	default Future<@Nullable Id> getFriendRequestUserIdByMessageId(Id messageId) {
+		return getFriendRequests().<@Nullable Id>map(requests -> {
+			for (StoredFriendRequest request : requests) {
+				if (messageId.equals(request.messageId()) && (!request.initiator().equals(request.id()) || request.accepted()))
+					return request.id();
+			}
+			return null;
+		});
+	}
+
+	/**
+	 * Updates the delivery status for a tracked friend request identified by its handshake message id,
+	 * without modifying {@code updatedAt}.
+	 *
+	 * @param messageId the application-level handshake message id
+	 * @param status the delivery status to set
+	 * @param deliveryReason the optional reason associated with the delivery status
+	 * @param deliveryAt the timestamp representing when the delivery receipt was generated
+	 * @return a future with the updated friend request's user id, or {@code null} if no tracked request matches
+	 */
+	Future<@Nullable Id> updateFriendRequestDeliveryStatus(Id messageId, DeliveryStatus status,
+														   @Nullable String deliveryReason, long deliveryAt);
+
+	/**
+	 * Marks an unaccepted friend request identified by {@code (userId, expectedMessageId)} as
+	 * accepted without modifying its {@code messageId} or delivery fields.
+	 *
+	 * @param userId the id of the user whose friend request was accepted
+	 * @param expectedMessageId the {@code messageId} of the pending friend request being accepted
+	 * @param acceptedAt the acceptance timestamp, in milliseconds since the epoch
+	 * @param updatedAt the update timestamp, in milliseconds since the epoch
+	 * @return a future with {@code true} if the matching unaccepted request was updated, {@code false} otherwise
+	 */
+	Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, long acceptedAt, long updatedAt);
+
+	/**
+	 * Marks an unaccepted friend request identified by {@code (userId, expectedMessageId)} as
+	 * accepted, sets its {@code messageId} to the outgoing acceptance handshake id, and resets
+	 * delivery fields so receipts track the acceptance handshake.
+	 *
+	 * @param userId the id of the user whose friend request was accepted
+	 * @param expectedMessageId the {@code messageId} of the pending friend request being accepted
+	 * @param acceptedAt the acceptance timestamp, in milliseconds since the epoch
+	 * @param updatedAt the update timestamp, in milliseconds since the epoch
+	 * @param acceptMessageId the application-level id of the outgoing acceptance handshake message
+	 * @return a future with {@code true} if the matching unaccepted request was updated, {@code false} otherwise
+	 */
+	Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, long acceptedAt, long updatedAt,
+												Id acceptMessageId);
 
 	/**
 	 * Retrieves all friend requests.

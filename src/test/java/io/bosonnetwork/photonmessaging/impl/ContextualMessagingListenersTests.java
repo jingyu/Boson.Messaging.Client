@@ -86,6 +86,11 @@ class ContextualMessagingListenersTests {
 		public void onFriendRequestAccepted(Id userId) {
 			callback.run();
 		}
+
+		@Override
+		public void onFriendRequestDeliveryReceipt(Id userId, MessageDeliveryReceipt receipt) {
+			callback.run();
+		}
 	}
 
 	private enum ListenerType {
@@ -101,7 +106,10 @@ class ContextualMessagingListenersTests {
 		SESSION(PhotonMessagingListeners::addSessionListener, PhotonMessagingListeners::removeSessionListener,
 				l -> l.onNewSession(new SessionInfo(Id.random(), true, 1L, "127.0.0.1"))),
 		FRIEND_REQUEST(PhotonMessagingListeners::addFriendRequestListener, PhotonMessagingListeners::removeFriendRequestListener,
-				l -> l.onFriendRequestAccepted(Id.random()));
+				l -> l.onFriendRequestAccepted(Id.random())),
+		FRIEND_REQUEST_RECEIPT(PhotonMessagingListeners::addFriendRequestListener, PhotonMessagingListeners::removeFriendRequestListener,
+				l -> l.onFriendRequestDeliveryReceipt(Id.random(),
+						new MessageDeliveryReceipt(Id.random(), DeliveryStatus.DELIVERED, null, 1L)));
 
 		final BiConsumer<PhotonMessagingListeners, RecordingListener> add;
 		final BiConsumer<PhotonMessagingListeners, RecordingListener> remove;

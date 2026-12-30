@@ -31,7 +31,9 @@ import org.junit.jupiter.api.Test;
 
 import io.bosonnetwork.Id;
 import io.bosonnetwork.photonmessaging.ConnectionListener;
+import io.bosonnetwork.photonmessaging.DeliveryStatus;
 import io.bosonnetwork.photonmessaging.FriendRequestListener;
+import io.bosonnetwork.photonmessaging.MessageDeliveryReceipt;
 
 public class PhotonMessagingListenersTests {
 	private static class RecordingConnectionListener implements ConnectionListener {
@@ -122,6 +124,11 @@ public class PhotonMessagingListenersTests {
 		public void onFriendRequestAccepted(Id userId) {
 			events.add("accepted:" + userId);
 		}
+
+		@Override
+		public void onFriendRequestDeliveryReceipt(Id userId, MessageDeliveryReceipt receipt) {
+			events.add("receipt:" + userId + ":" + receipt.getMessageId() + ":" + receipt.getStatus());
+		}
 	}
 
 	@Test
@@ -134,10 +141,13 @@ public class PhotonMessagingListenersTests {
 
 		Id alice = Id.random();
 		Id bob = Id.random();
+		MessageDeliveryReceipt receipt = new MessageDeliveryReceipt(Id.random(), DeliveryStatus.DELIVERED, null, 1L);
 		listeners.onFriendRequest(alice, "Hi, I'm Alice");
 		listeners.onFriendRequestAccepted(bob);
+		listeners.onFriendRequestDeliveryReceipt(bob, receipt);
 
-		List<String> expected = List.of("request:" + alice + ":Hi, I'm Alice", "accepted:" + bob);
+		List<String> expected = List.of("request:" + alice + ":Hi, I'm Alice", "accepted:" + bob,
+				"receipt:" + bob + ":" + receipt.getMessageId() + ":DELIVERED");
 		assertEquals(expected, first.events);
 		assertEquals(expected, second.events);
 	}
@@ -145,16 +155,19 @@ public class PhotonMessagingListenersTests {
 	@Test
 	void friendRequestEventsWithoutListenersAreDropped() {
 		PhotonMessagingListeners listeners = new PhotonMessagingListeners();
+		MessageDeliveryReceipt receipt = new MessageDeliveryReceipt(Id.random(), DeliveryStatus.DELIVERED, null, 1L);
 
 		// Nothing registered, or everything removed again: dispatch is a no-op, not an error.
 		listeners.onFriendRequest(Id.random(), "Hello");
 		listeners.onFriendRequestAccepted(Id.random());
+		listeners.onFriendRequestDeliveryReceipt(Id.random(), receipt);
 
 		RecordingFriendRequestListener listener = new RecordingFriendRequestListener();
 		listeners.addFriendRequestListener(listener);
 		listeners.removeFriendRequestListener(listener);
 		listeners.onFriendRequest(Id.random(), "Hello");
 		listeners.onFriendRequestAccepted(Id.random());
+		listeners.onFriendRequestDeliveryReceipt(Id.random(), receipt);
 
 		assertEquals(List.of(), listener.events);
 	}
@@ -168,19 +181,22 @@ public class PhotonMessagingListenersTests {
 		listeners.addFriendRequestListener(kept);
 
 		Id alice = Id.random();
+		MessageDeliveryReceipt receipt = new MessageDeliveryReceipt(Id.random(), DeliveryStatus.RECIPIENT_UNRESOLVED, null, 1L);
 		listeners.onFriendRequest(alice, "first");
 		listeners.removeFriendRequestListener(removed);
 		listeners.onFriendRequest(alice, "second");
 		listeners.onFriendRequestAccepted(alice);
+		listeners.onFriendRequestDeliveryReceipt(alice, receipt);
 
 		assertEquals(List.of("request:" + alice + ":first"), removed.events);
-		assertEquals(List.of("request:" + alice + ":first", "request:" + alice + ":second", "accepted:" + alice),
+		assertEquals(List.of("request:" + alice + ":first", "request:" + alice + ":second", "accepted:" + alice,
+						"receipt:" + alice + ":" + receipt.getMessageId() + ":RECIPIENT_UNRESOLVED"),
 				kept.events);
 
 		// Removing a listener that was never added leaves the others registered.
 		listeners.removeFriendRequestListener(new RecordingFriendRequestListener());
 		listeners.onFriendRequestAccepted(alice);
-		assertEquals(4, kept.events.size());
+		assertEquals(5, kept.events.size());
 	}
 
 	@Test
@@ -191,6 +207,8 @@ public class PhotonMessagingListenersTests {
 
 		listeners.removeAllListeners();
 		listeners.onFriendRequest(Id.random(), "Hello");
+		listeners.onFriendRequestDeliveryReceipt(Id.random(),
+				new MessageDeliveryReceipt(Id.random(), DeliveryStatus.DELIVERED, null, 1L));
 
 		assertEquals(List.of(), listener.events);
 	}
@@ -208,15 +226,23 @@ public class PhotonMessagingListenersTests {
 			public void onFriendRequestAccepted(Id userId) {
 				throw new RuntimeException("boom");
 			}
+
+			@Override
+			public void onFriendRequestDeliveryReceipt(Id userId, MessageDeliveryReceipt receipt) {
+				throw new RuntimeException("boom");
+			}
 		};
 		RecordingFriendRequestListener good = new RecordingFriendRequestListener();
 		listeners.addFriendRequestListener(throwing);
 		listeners.addFriendRequestListener(good);
 
 		Id alice = Id.random();
+		MessageDeliveryReceipt receipt = new MessageDeliveryReceipt(Id.random(), DeliveryStatus.EXPIRED, null, 2L);
 		listeners.onFriendRequest(alice, "Hello");
 		listeners.onFriendRequestAccepted(alice);
+		listeners.onFriendRequestDeliveryReceipt(alice, receipt);
 
-		assertEquals(List.of("request:" + alice + ":Hello", "accepted:" + alice), good.events);
+		assertEquals(List.of("request:" + alice + ":Hello", "accepted:" + alice,
+				"receipt:" + alice + ":" + receipt.getMessageId() + ":EXPIRED"), good.events);
 	}
 }

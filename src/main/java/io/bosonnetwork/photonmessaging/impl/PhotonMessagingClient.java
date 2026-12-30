@@ -587,11 +587,11 @@ public class PhotonMessagingClient implements MessagingClient {
 		// friend request is a notification message to the target user
 		long now = originTimestamp();
 		Handshake hs = Handshake.friendRequest(hello, now);
-		PhotonFriendRequest request = new PhotonFriendRequest(userId, userIdentity.getId(), hello, now, now);
+		Id messageId = DeviceOriginated.generateId(getDeviceId(), now);
+		PhotonFriendRequest request = new PhotonFriendRequest(userId, userIdentity.getId(), hello, now, now, messageId);
 
 		return ContextualFuture.ofCaller(context.call(() ->
 				context.onContext(repository.putFriendRequest(request)).compose(vv -> {
-					Id messageId = DeviceOriginated.generateId(getDeviceId(), now);
 					PhotonMessage<Handshake> message = new PhotonMessage<>(messageId,
 							userId, Message.Type.HANDSHAKE_MESSAGE, now, hs);
 					log.trace("Sending friend request to {}", userId);
@@ -640,17 +640,28 @@ public class PhotonMessagingClient implements MessagingClient {
 			Handshake hs = Handshake.friendRequestAccept(sessionKey, now);
 
 			return context.call(() -> {
+				Id expectedMessageId = request.getMessageId();
 				Id messageId = DeviceOriginated.generateId(getDeviceId(), now);
 				PhotonMessage<Handshake> message = new PhotonMessage<>(messageId,
 						userId, Message.Type.HANDSHAKE_MESSAGE, now, hs);
 				log.trace("Sending friend request accept to {}", userId);
 				return sendMessageInternal(message).compose(packetId -> context.onContext(message.getFuture())).compose(ack -> {
-					request.accept();
+					request.accept(System.currentTimeMillis(), messageId);
 					log.trace("Friend request accept sent to {}", userId);
-					return context.onContext(repository.putFriendRequest(request)).compose(vv -> {
-						log.trace("Friend request accepted, adding to contacts");
-						byte[] sk = selfContext.encrypt(sessionKey);
-						return addFriendInternal(userId, sk, null).mapEmpty();
+					return context.onContext(repository.updateFriendRequestAccepted(userId, expectedMessageId,
+							request.getAcceptedAt(), request.getUpdatedAt(), messageId)).compose(updated -> {
+						if (!updated) {
+							log.warn("Friend request from {} changed before acceptance completed, skipping local update", userId);
+							return context.succeededFuture();
+						}
+						return applyCachedFriendRequestDeliveryReceipt(messageId, userId).recover(e -> {
+							log.error("Failed to apply cached delivery receipt for friend request accept {}", messageId, e);
+							return context.succeededFuture();
+						}).compose(vv -> {
+							log.trace("Friend request accepted, adding to contacts");
+							byte[] sk = selfContext.encrypt(sessionKey);
+							return addFriendInternal(userId, sk, null).mapEmpty();
+						});
 					});
 				});
 			});
@@ -2334,7 +2345,7 @@ public class PhotonMessagingClient implements MessagingClient {
 		if (type == Message.Type.HANDSHAKE_MESSAGE) {
 			Handshake hs = Handshake.parse(message.getPayload());
 			hs.setFrom(message.getFromOrThrow());
-			return processHandshake(hs);
+			return processHandshake(message.getId(), hs);
 		}
 
 		log.warn("Received a CONTROL message from USER inbox, ignored");
@@ -2372,11 +2383,21 @@ public class PhotonMessagingClient implements MessagingClient {
 					case FRIEND_REQUEST -> {
 						String hello = handshake.getBody();
 						log.trace("Friend request sent to {}", message.getRecipient());
-						// Replaces whatever record this device keeps for the user, as on the sending
-						// device; the week to expiry counts from the moment it was sent.
-						PhotonFriendRequest fr = PhotonFriendRequest.received(message.getRecipient(), getUserId(), hello,
-								handshake.getTimestamp(), System.currentTimeMillis());
-						yield context.onContext(repository.putFriendRequest(fr));
+						yield context.onContext(repository.getFriendRequest(message.getRecipient())).compose(existing -> {
+							// Duplicate QoS 1 outbox redelivery of the same envelope must not erase a saved
+							// delivery receipt or acceptance state; a resend carries a new messageId.
+							if (existing != null && existing.getMessageId().equals(message.getId())
+									&& existing.getInitiatorId().equals(getUserId())) {
+								log.trace("Ignoring duplicate outbox friend request {} to {}", message.getId(), message.getRecipient());
+								return applyCachedFriendRequestDeliveryReceipt(message.getId(), message.getRecipient());
+							}
+							// Replaces whatever record this device keeps for the user, as on the sending
+							// device; the week to expiry counts from the moment it was sent.
+							PhotonFriendRequest fr = PhotonFriendRequest.received(message.getRecipient(), getUserId(), hello,
+									handshake.getTimestamp(), System.currentTimeMillis(), message.getId());
+							return context.onContext(repository.putFriendRequest(fr))
+									.compose(v -> applyCachedFriendRequestDeliveryReceipt(message.getId(), message.getRecipient()));
+						});
 					}
 
 					case FRIEND_REQUEST_ACCEPT -> {
@@ -2390,9 +2411,12 @@ public class PhotonMessagingClient implements MessagingClient {
 								return Future.succeededFuture();
 							}
 
-							PhotonFriendRequest request = (PhotonFriendRequest) fr;
-							request.accept(PhotonFriendRequest.notInTheFuture(handshake.getTimestamp(), System.currentTimeMillis()));
-							return context.onContext(repository.putFriendRequest(request));
+							long acceptedAt = PhotonFriendRequest.notInTheFuture(handshake.getTimestamp(), System.currentTimeMillis());
+							return context.onContext(repository.updateFriendRequestAccepted(
+									message.getRecipient(), fr.getMessageId(), acceptedAt, acceptedAt, message.getId()))
+									.compose(updated -> updated ?
+											applyCachedFriendRequestDeliveryReceipt(message.getId(), message.getRecipient()) :
+											context.succeededFuture());
 						});
 					}
 				};
@@ -2445,7 +2469,7 @@ public class PhotonMessagingClient implements MessagingClient {
 		return Future.succeededFuture();
 	}
 
-	private Future<Void> processHandshake(Handshake handshake) {
+	private Future<Void> processHandshake(Id messageId, Handshake handshake) {
 		final Id from = handshake.getFromOrThrow();
 
 		return switch (handshake.getType()) {
@@ -2475,7 +2499,7 @@ public class PhotonMessagingClient implements MessagingClient {
 					// both sides expire the request together however late it arrives - but never from a
 					// time in the future, which would stretch it out.
 					PhotonFriendRequest fr = PhotonFriendRequest.received(from, from, hello,
-							handshake.getTimestamp(), System.currentTimeMillis());
+							handshake.getTimestamp(), System.currentTimeMillis(), messageId);
 					return context.onContext(repository.putFriendRequest(fr)).andThen(ar -> {
 						listeners.onFriendRequest(from, hello);
 					});
@@ -2522,6 +2546,7 @@ public class PhotonMessagingClient implements MessagingClient {
 							return Future.succeededFuture();
 						}
 
+						Id expectedMessageId = request.getMessageId();
 						request.accept(acceptedAt);
 						log.trace("Updating friend request status to accepted: {}", from);
 
@@ -2529,12 +2554,18 @@ public class PhotonMessagingClient implements MessagingClient {
 							// Another device of this user got here first and the new friend has already
 							// been synced to this one; only the request record is left to update.
 							log.trace("{} is already a friend, only updating the friend request", from);
-							return context.onContext(repository.putFriendRequest(request));
+							return context.onContext(repository.updateFriendRequestAccepted(
+									from, expectedMessageId, request.getAcceptedAt(), request.getUpdatedAt())).mapEmpty();
 						}
 
-						return context.onContext(repository.putFriendRequest(request)).andThen(rar -> {
+						return context.onContext(repository.updateFriendRequestAccepted(
+								from, expectedMessageId, request.getAcceptedAt(), request.getUpdatedAt())).andThen(rar -> {
 							if (rar.failed())
 								log.error("Failed to update the friend request status", rar.cause());
+							else if (!Boolean.TRUE.equals(rar.result())) {
+								log.warn("Friend request to {} changed before acceptance was applied, ignored", from);
+								return;
+							}
 
 							byte[] sk = selfContext.encrypt(sessionKey);
 							Friend friend = new Friend(from, sk, null);
@@ -2555,7 +2586,7 @@ public class PhotonMessagingClient implements MessagingClient {
 									listeners.onFriendRequestAccepted(friend.getId());
 								}).otherwiseEmpty();
 							});
-						});
+						}).mapEmpty();
 					});
 				});
 			}
@@ -2566,8 +2597,15 @@ public class PhotonMessagingClient implements MessagingClient {
 		Id messageId = receipt.getMessageId();
 		// Register before the lookup: an outbox write can finish while that lookup is pending.
 		earlyReceipts.synchronous().asMap().compute(messageId, (id, previous) -> receipt);
-		return context.onContext(repository.messageExists(messageId))
-				.compose(exists -> exists ? applyCachedDeliveryReceipt(messageId) : context.succeededFuture());
+		return context.onContext(repository.messageExists(messageId)).compose(exists -> {
+			if (exists)
+				return applyCachedDeliveryReceipt(messageId);
+
+			return context.onContext(repository.getFriendRequestUserIdByMessageId(messageId))
+					.compose(userId -> userId != null
+							? applyCachedFriendRequestDeliveryReceipt(messageId, userId)
+							: context.succeededFuture());
+		});
 	}
 
 	Future<Void> applyCachedDeliveryReceipt(Id messageId) {
@@ -2585,6 +2623,25 @@ public class PhotonMessagingClient implements MessagingClient {
 							conversation.updateDeliveryStatus(receipt);
 					}
 					listeners.onDeliveryReceipt(receipt);
+				}).mapEmpty();
+	}
+
+	Future<Void> applyCachedFriendRequestDeliveryReceipt(Id messageId, Id fallbackUserId) {
+		MessageDeliveryReceipt receipt = earlyReceipts.synchronous().getIfPresent(messageId);
+		if (receipt == null)
+			return context.succeededFuture();
+
+		// Both paths run on the client context; take the entry before starting the asynchronous update.
+		earlyReceipts.synchronous().invalidate(messageId);
+		return context.onContext(repository.updateFriendRequestDeliveryStatus(messageId, receipt.getStatus(), receipt.getReason(), receipt.getTimestamp()))
+				.andThen(ar -> {
+					if (ar.succeeded()) {
+						Id userId = ar.result();
+						if (userId != null)
+							listeners.onFriendRequestDeliveryReceipt(userId, receipt);
+					} else {
+						listeners.onFriendRequestDeliveryReceipt(fallbackUserId, receipt);
+					}
 				}).mapEmpty();
 	}
 

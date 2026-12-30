@@ -28,6 +28,7 @@ import org.slf4j.Logger;
 
 import io.bosonnetwork.Id;
 import io.bosonnetwork.photonmessaging.FriendRequestListener;
+import io.bosonnetwork.photonmessaging.MessageDeliveryReceipt;
 
 public class FriendRequestListenerArray extends CopyOnWriteArrayList<FriendRequestListener> implements FriendRequestListener {
 	private static final long serialVersionUID = -3378257093435511382L;
@@ -57,6 +58,17 @@ public class FriendRequestListenerArray extends CopyOnWriteArrayList<FriendReque
 				listener.onFriendRequestAccepted(userId);
 			} catch (Throwable t) {
 				log.error("Error dispatching onFriendRequestAccepted to listener: {}", listener, t);
+			}
+		}
+	}
+
+	@Override
+	public void onFriendRequestDeliveryReceipt(Id userId, MessageDeliveryReceipt receipt) {
+		for (FriendRequestListener listener : this) {
+			try {
+				listener.onFriendRequestDeliveryReceipt(userId, receipt);
+			} catch (Throwable t) {
+				log.error("Error dispatching onFriendRequestDeliveryReceipt to listener: {}", listener, t);
 			}
 		}
 	}

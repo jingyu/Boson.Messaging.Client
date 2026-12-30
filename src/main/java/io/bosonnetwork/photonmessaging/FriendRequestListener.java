@@ -25,8 +25,11 @@ package io.bosonnetwork.photonmessaging;
 import io.bosonnetwork.Id;
 
 /**
- * An interface for handling events related to friend request actions, such as
- * receiving and accepting friend requests.
+ * Listener for events related to friend requests, such as incoming requests, acceptances, and
+ * handshake delivery receipts.
+ * <p>
+ * Local persistence is attempted before dispatch where applicable, but a storage failure does not
+ * suppress an observed event. A callback does not guarantee that the update was saved locally.
  */
 public interface FriendRequestListener {
 	/**
@@ -43,4 +46,13 @@ public interface FriendRequestListener {
 	 * @param userId An identifier representing the user who accepted the friend request.
 	 */
 	void onFriendRequestAccepted(Id userId);
+
+	/**
+	 * Called when a delivery receipt is received for an outgoing friend request or friend request
+	 * acceptance handshake.
+	 *
+	 * @param userId the identifier of the other user associated with the friend request.
+	 * @param receipt the delivery receipt containing the handshake message ID and delivery status.
+	 */
+	void onFriendRequestDeliveryReceipt(Id userId, MessageDeliveryReceipt receipt);
 }

@@ -67,6 +67,7 @@ import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.photonmessaging.Configuration;
 import io.bosonnetwork.photonmessaging.ConnectionListener;
+import io.bosonnetwork.photonmessaging.DeliveryStatus;
 import io.bosonnetwork.photonmessaging.FriendRequest;
 import io.bosonnetwork.photonmessaging.MessagingStore;
 import io.bosonnetwork.photonmessaging.exceptions.ConnectionException;
@@ -160,8 +161,10 @@ class PhotonMessagingClientMqtt5Tests {
 		awaitConnection(17);
 
 		Id peer = randomId();
+		Id incomingMessageId = randomId();
 		long now = System.currentTimeMillis();
-		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(peer, peer, "hi", now, now, false, 0L))
+		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(peer, peer, "hi", now, now, false, 0L,
+				incomingMessageId, DeliveryStatus.UNDELIVERED, null, 0L))
 				.toCompletionStage().toCompletableFuture());
 
 		ExecutionException failure = assertThrows(ExecutionException.class,
@@ -171,6 +174,7 @@ class PhotonMessagingClientMqtt5Tests {
 
 		FriendRequest stored = await(client.getFriendRequest(peer)).orElseThrow();
 		assertFalse(stored.isAccepted());
+		assertEquals(incomingMessageId, stored.getMessageId());
 	}
 
 	@Test
@@ -257,7 +261,8 @@ class PhotonMessagingClientMqtt5Tests {
 		Id peerId = Id.of(peerKey.publicKey().bytes());
 		Id userId = Id.of(userKey.publicKey().bytes());
 		long now = System.currentTimeMillis();
-		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(peerId, peerId, "hi", now, now, false, 0L))
+		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(peerId, peerId, "hi", now, now, false, 0L,
+				randomId(), DeliveryStatus.UNDELIVERED, null, 0L))
 				.toCompletionStage().toCompletableFuture());
 
 		// Two unconfirmed accept attempts (e.g. lost or rejected PUBACK) must carry the exact same session key.
@@ -339,6 +344,40 @@ class PhotonMessagingClientMqtt5Tests {
 		assertTrue(client.isRunning());
 		assertTrue(client.isConnected());
 		assertEquals(3, attempts.get());
+	}
+
+	@Test
+	void delayedAcceptPubackDoesNotModifyReplacementRequest(Vertx vertx) throws Exception {
+		CompletableFuture<Runnable> ackPublish = new CompletableFuture<>();
+		startClient(vertx, (endpoint, message) ->
+				ackPublish.complete(() -> endpoint.publishAcknowledge(
+						message.messageId(), MqttPubAckReasonCode.SUCCESS, MqttProperties.NO_PROPERTIES)));
+
+		Id peer = randomId();
+		Id originalId = randomId();
+		Id replacementId = randomId();
+		long now = System.currentTimeMillis();
+		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
+				peer, peer, "first", now, now, false, 0L,
+				originalId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+
+		CompletableFuture<Void> accepting = client.acceptFriendRequest(peer);
+		Runnable releasePuback = ackPublish.get(10, TimeUnit.SECONDS);
+
+		// While acceptFriendRequest waits for PUBACK, the stored request is replaced by a new incoming one.
+		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
+				peer, peer, "replacement", now + 100L, now + 100L, false, 0L,
+				replacementId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+
+		releasePuback.run();
+		await(accepting);
+
+		FriendRequest saved = await(client.getFriendRequest(peer)).orElseThrow();
+		assertFalse(saved.isAccepted());
+		assertEquals(replacementId, saved.getMessageId());
+		assertEquals("replacement", saved.getHello());
+		assertEquals(DeliveryStatus.UNDELIVERED, saved.getDeliveryStatus());
+		assertTrue(await(client.getContact(peer)).isEmpty());
 	}
 
 	private String awaitConnection(int expectedRevision) throws InterruptedException {

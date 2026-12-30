@@ -168,20 +168,62 @@ public class SqlDialect {
 	// Friend Requests
 	public String upsertFriendRequest() {
 		return """
-				INSERT INTO friend_requests (id, initiator, hello, created_at, updated_at, accepted, accepted_at)
-				VALUES (#{id}, #{initiator}, #{hello}, #{createdAt}, #{updatedAt}, #{accepted}, #{acceptedAt})
+				INSERT INTO friend_requests (id, initiator, hello, created_at, updated_at, accepted, accepted_at,
+						message_id, delivery_status, delivery_reason, delivery_at)
+				VALUES (#{id}, #{initiator}, #{hello}, #{createdAt}, #{updatedAt}, #{accepted}, #{acceptedAt},
+						#{messageId}, #{deliveryStatus}, #{deliveryReason}, #{deliveryAt})
 				ON CONFLICT (id) DO UPDATE SET
 					initiator = EXCLUDED.initiator,
 					hello = EXCLUDED.hello,
 					created_at = EXCLUDED.created_at,
 					updated_at = EXCLUDED.updated_at,
 					accepted = EXCLUDED.accepted,
-					accepted_at = EXCLUDED.accepted_at
+					accepted_at = EXCLUDED.accepted_at,
+					message_id = EXCLUDED.message_id,
+					delivery_status = EXCLUDED.delivery_status,
+					delivery_reason = EXCLUDED.delivery_reason,
+					delivery_at = EXCLUDED.delivery_at
 				""";
 	}
 
 	public String selectFriendRequest() {
 		return "SELECT * FROM friend_requests WHERE id = #{id}";
+	}
+
+	public String selectFriendRequestUserIdByMessageId() {
+		return "SELECT id FROM friend_requests WHERE message_id = #{messageId} AND (initiator != id OR accepted = TRUE)";
+	}
+
+	public String updateFriendRequestDeliveryStatus() {
+		return """
+				UPDATE friend_requests SET delivery_status = #{deliveryStatus},
+					delivery_reason = #{deliveryReason},
+					delivery_at = #{deliveryAt}
+				WHERE message_id = #{messageId} AND (initiator != id OR accepted = TRUE)
+				RETURNING id
+				""";
+	}
+
+	public String updateFriendRequestAccepted() {
+		return """
+				UPDATE friend_requests SET accepted = TRUE,
+					accepted_at = #{acceptedAt},
+					updated_at = #{updatedAt}
+				WHERE id = #{id} AND message_id = #{expectedMessageId} AND accepted = FALSE
+				""";
+	}
+
+	public String updateFriendRequestAcceptedWithMessageId() {
+		return """
+				UPDATE friend_requests SET accepted = TRUE,
+					accepted_at = #{acceptedAt},
+					updated_at = #{updatedAt},
+					message_id = #{messageId},
+					delivery_status = 0,
+					delivery_reason = NULL,
+					delivery_at = 0
+				WHERE id = #{id} AND message_id = #{expectedMessageId} AND accepted = FALSE
+				""";
 	}
 
 	public String selectAllFriendRequests() {

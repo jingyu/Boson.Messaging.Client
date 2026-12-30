@@ -115,4 +115,45 @@ public interface FriendRequest {
 	 * @return the update timestamp in milliseconds since the epoch.
 	 */
 	long getUpdatedAt();
+
+	/**
+	 * Returns the application-level handshake message identifier associated with this friend request.
+	 * <p>
+	 * For an outgoing request, this is the identifier of the outgoing friend-request handshake. For
+	 * an unaccepted incoming request, it is the identifier of the received friend-request handshake.
+	 * Once the local user accepts an incoming request, it becomes the identifier of the outgoing
+	 * acceptance handshake.
+	 * </p>
+	 *
+	 * @return the non-null handshake message {@link Id}.
+	 */
+	Id getMessageId();
+
+	/**
+	 * Returns the last known delivery status reported by the service for the local user's outgoing
+	 * handshake on this record.
+	 * <p>
+	 * {@link DeliveryStatus#UNDELIVERED} with a zero {@link #getDeliveryAt()} means no receipt has
+	 * been recorded (including unaccepted incoming requests and legacy pre-migration records).
+	 * {@link DeliveryStatus#DELIVERED} means the recipient's home service accepted the handshake
+	 * envelope, not device delivery, unblocked status, or acceptance.
+	 * </p>
+	 *
+	 * @return the delivery status.
+	 */
+	DeliveryStatus getDeliveryStatus();
+
+	/**
+	 * Returns the optional explanation attached to the delivery receipt.
+	 *
+	 * @return the receipt reason, or {@code null} when none was supplied.
+	 */
+	@Nullable String getDeliveryReason();
+
+	/**
+	 * Returns the service-generated delivery receipt timestamp.
+	 *
+	 * @return milliseconds since the epoch, or {@code 0} when no receipt has been recorded.
+	 */
+	long getDeliveryAt();
 }

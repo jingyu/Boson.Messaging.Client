@@ -259,6 +259,11 @@ public class PhotonMessagingListeners implements ConnectionListener, MessageList
 		public void onFriendRequestAccepted(Id userId) {
 			dispatch("onFriendRequestAccepted", () -> listener.onFriendRequestAccepted(userId));
 		}
+
+		@Override
+		public void onFriendRequestDeliveryReceipt(Id userId, MessageDeliveryReceipt receipt) {
+			dispatch("onFriendRequestDeliveryReceipt", () -> listener.onFriendRequestDeliveryReceipt(userId, receipt));
+		}
 	}
 
 	public void addConnectionListener(ConnectionListener listener) {
@@ -755,6 +760,18 @@ public class PhotonMessagingListeners implements ConnectionListener, MessageList
 				listener.onFriendRequestAccepted(userId);
 			} catch (Throwable t) {
 				log.error("Error dispatching onFriendRequestAccepted to listener: {}", listener, t);
+			}
+		}
+	}
+
+	@Override
+	public void onFriendRequestDeliveryReceipt(Id userId, MessageDeliveryReceipt receipt) {
+		FriendRequestListener listener = friendRequestListener;
+		if (listener != null) {
+			try {
+				listener.onFriendRequestDeliveryReceipt(userId, receipt);
+			} catch (Throwable t) {
+				log.error("Error dispatching onFriendRequestDeliveryReceipt to listener: {}", listener, t);
 			}
 		}
 	}
