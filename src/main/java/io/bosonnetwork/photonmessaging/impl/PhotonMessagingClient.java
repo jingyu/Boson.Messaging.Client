@@ -650,17 +650,31 @@ public class PhotonMessagingClient implements MessagingClient {
 					log.trace("Friend request accept sent to {}", userId);
 					return context.onContext(repository.updateFriendRequestAccepted(userId, expectedMessageId,
 							request.getAcceptedAt(), request.getUpdatedAt(), messageId)).compose(updated -> {
-						if (!updated) {
-							log.warn("Friend request from {} changed before acceptance completed, skipping local update", userId);
-							return context.succeededFuture();
+						if (updated) {
+							return applyCachedFriendRequestDeliveryReceipt(messageId, userId).recover(e -> {
+								log.error("Failed to apply cached delivery receipt for friend request accept {}", messageId, e);
+								return context.succeededFuture();
+							}).compose(vv -> {
+								log.trace("Friend request accepted, adding to contacts");
+								byte[] sk = selfContext.encrypt(sessionKey);
+								return ensureFriendAdded(userId, sk, RECONCILE_ATTEMPTS);
+							});
 						}
-						return applyCachedFriendRequestDeliveryReceipt(messageId, userId).recover(e -> {
-							log.error("Failed to apply cached delivery receipt for friend request accept {}", messageId, e);
-							return context.succeededFuture();
-						}).compose(vv -> {
-							log.trace("Friend request accepted, adding to contacts");
+
+						return context.onContext(repository.getFriendRequest(userId)).compose(current -> {
+							// Another device of this user may have echoed an acceptance for the same
+							// pending request before our PUBACK returned. Distinguish that case (where
+							// we must still ensure the friend contact is added) from a removed,
+							// direction-flipped, or replaced request.
+							if (current == null || current.isOutgoing() || !current.isAccepted()
+									|| current.getCreatedAt() != request.getCreatedAt()) {
+								log.warn("Friend request from {} changed before acceptance completed, skipping local update", userId);
+								return context.succeededFuture();
+							}
+
+							log.trace("Concurrent accept echo observed for {}, ensuring friend contact is added", userId);
 							byte[] sk = selfContext.encrypt(sessionKey);
-							return addFriendInternal(userId, sk, null).mapEmpty();
+							return ensureFriendAdded(userId, sk, RECONCILE_ATTEMPTS);
 						});
 					});
 				});
@@ -668,6 +682,30 @@ public class PhotonMessagingClient implements MessagingClient {
 		});
 
 		return ContextualFuture.ofCaller(context.context(), future);
+	}
+
+	private Future<Void> ensureFriendAdded(Id userId, byte[] encryptedSessionKey, int attempts) {
+		return context.onContext(contact(userId)).compose(existingContact -> {
+			if (existingContact != null && existingContact.getType() == Contact.Type.FRIEND)
+				return context.succeededFuture();
+
+			return addFriendInternal(userId, encryptedSessionKey, null).<Void>mapEmpty().recover(e -> {
+				if (e instanceof ContactAlreadyExistsException || e instanceof RevisionOutdateException) {
+					log.debug("Contact add for {} conflicted (attempts remaining: {}): {}",
+							userId, attempts - 1, e.getMessage());
+					return enqueueContactResync().compose(vv -> context.onContext(contact(userId))).compose(syncedContact -> {
+						if (syncedContact != null && syncedContact.getType() == Contact.Type.FRIEND)
+							return context.succeededFuture();
+
+						if (attempts > 1)
+							return ensureFriendAdded(userId, encryptedSessionKey, attempts - 1);
+
+						return context.failedFuture(e);
+					});
+				}
+				return context.failedFuture(e);
+			});
+		});
 	}
 
 	static Signature.KeyPair deriveFriendSessionKey(Signature.PrivateKey userKey, Id peerId, long createdAt) {
@@ -2383,21 +2421,13 @@ public class PhotonMessagingClient implements MessagingClient {
 					case FRIEND_REQUEST -> {
 						String hello = handshake.getBody();
 						log.trace("Friend request sent to {}", message.getRecipient());
-						yield context.onContext(repository.getFriendRequest(message.getRecipient())).compose(existing -> {
-							// Duplicate QoS 1 outbox redelivery of the same envelope must not erase a saved
-							// delivery receipt or acceptance state; a resend carries a new messageId.
-							if (existing != null && existing.getMessageId().equals(message.getId())
-									&& existing.getInitiatorId().equals(getUserId())) {
-								log.trace("Ignoring duplicate outbox friend request {} to {}", message.getId(), message.getRecipient());
-								return applyCachedFriendRequestDeliveryReceipt(message.getId(), message.getRecipient());
-							}
-							// Replaces whatever record this device keeps for the user, as on the sending
-							// device; the week to expiry counts from the moment it was sent.
-							PhotonFriendRequest fr = PhotonFriendRequest.received(message.getRecipient(), getUserId(), hello,
-									handshake.getTimestamp(), System.currentTimeMillis(), message.getId());
-							return context.onContext(repository.putFriendRequest(fr))
-									.compose(v -> applyCachedFriendRequestDeliveryReceipt(message.getId(), message.getRecipient()));
-						});
+						// Replaces whatever record this device keeps for the user unless the store already
+						// holds this envelope or a newer outgoing request; the week to expiry counts from
+						// the moment it was sent.
+						PhotonFriendRequest fr = PhotonFriendRequest.received(message.getRecipient(), getUserId(), hello,
+								handshake.getTimestamp(), System.currentTimeMillis(), message.getId());
+						yield context.onContext(repository.putFriendRequest(fr))
+								.compose(v -> applyCachedFriendRequestDeliveryReceipt(message.getId(), message.getRecipient()));
 					}
 
 					case FRIEND_REQUEST_ACCEPT -> {
@@ -2996,6 +3026,18 @@ public class PhotonMessagingClient implements MessagingClient {
 	 * new queue: syncs still queued from the previous connection are dropped, the new connection's
 	 * startup sync covers them.
 	 */
+	private Future<Void> enqueueContactResync() {
+		final int generation = contactSyncGeneration;
+		Future<Void> synced = contactSyncChain.transform(ar -> {
+			if (generation != contactSyncGeneration)
+				return Future.failedFuture(new IllegalStateException("Contact sync superseded by a reconnect"));
+
+			return resyncContacts();
+		});
+		contactSyncChain = synced.otherwiseEmpty();
+		return synced;
+	}
+
 	private Future<Void> enqueueContactSync(ContactSync contactSync) {
 		final int generation = contactSyncGeneration;
 		Future<Void> applied = contactSyncChain.transform(ar -> {

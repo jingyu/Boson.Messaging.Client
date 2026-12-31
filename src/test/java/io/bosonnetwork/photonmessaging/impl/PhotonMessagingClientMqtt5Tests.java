@@ -67,13 +67,20 @@ import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.photonmessaging.Configuration;
 import io.bosonnetwork.photonmessaging.ConnectionListener;
+import io.bosonnetwork.photonmessaging.Contact;
 import io.bosonnetwork.photonmessaging.DeliveryStatus;
 import io.bosonnetwork.photonmessaging.FriendRequest;
+import io.bosonnetwork.photonmessaging.Message;
 import io.bosonnetwork.photonmessaging.MessagingStore;
 import io.bosonnetwork.photonmessaging.exceptions.ConnectionException;
 import io.bosonnetwork.photonmessaging.exceptions.MessagingException;
 import io.bosonnetwork.photonmessaging.exceptions.NotConnectedException;
+import io.bosonnetwork.photonmessaging.exceptions.rpc.RevisionOutdateException;
 import io.bosonnetwork.photonmessaging.impl.database.SqliteDatabase;
+import io.bosonnetwork.photonmessaging.impl.rpc.RpcErrorCode;
+import io.bosonnetwork.photonmessaging.impl.rpc.RpcMethod;
+import io.bosonnetwork.photonmessaging.impl.rpc.RpcRequest;
+import io.bosonnetwork.photonmessaging.impl.rpc.RpcResponse;
 import io.bosonnetwork.utils.Base58;
 
 @ExtendWith(VertxExtension.class)
@@ -377,6 +384,276 @@ class PhotonMessagingClientMqtt5Tests {
 		assertEquals(replacementId, saved.getMessageId());
 		assertEquals("replacement", saved.getHello());
 		assertEquals(DeliveryStatus.UNDELIVERED, saved.getDeliveryStatus());
+		assertTrue(await(client.getContact(peer)).isEmpty());
+	}
+
+	@Test
+	void concurrentAcceptEchoBeforePubackStillAddsFriendContact(Vertx vertx) throws Exception {
+		Id serviceId = Id.of(serviceKey.publicKey().bytes());
+		Id userId = Id.of(userKey.publicKey().bytes());
+		CryptoContext serverContext = new CryptoIdentity(serviceKey)
+				.createCryptoContext(Id.of(deviceKey.publicKey().bytes()));
+		CompletableFuture<Runnable> ackAcceptPublish = new CompletableFuture<>();
+		AtomicInteger contactMutateCalls = new AtomicInteger();
+
+		startClient(vertx, (endpoint, message) -> {
+			try {
+				BytesMessage bm = BytesMessage.parse(serverContext.decrypt(message.payload().getBytes()));
+				if (bm.getType() == Message.Type.HANDSHAKE_MESSAGE) {
+					ackAcceptPublish.complete(() -> endpoint.publishAcknowledge(
+							message.messageId(), MqttPubAckReasonCode.SUCCESS, MqttProperties.NO_PROPERTIES));
+				} else if (bm.getType() == Message.Type.CONTROL_MESSAGE && bm.getRecipient().equals(serviceId)) {
+					RpcRequest req = RpcRequest.parse(bm.getPayload());
+					endpoint.publishAcknowledge(message.messageId(), MqttPubAckReasonCode.SUCCESS, MqttProperties.NO_PROPERTIES);
+					if (req.getMethod() == RpcMethod.CONTACT_MUTATE) {
+						contactMutateCalls.incrementAndGet();
+						BytesMessage resp = new BytesMessage(randomId(), userId, Message.Type.CONTROL_MESSAGE,
+								System.currentTimeMillis(), RpcResponse.contactMutate(req.getId(), 18).serialize());
+						resp.setFrom(serviceId);
+						endpoint.publish("d/i", io.vertx.core.buffer.Buffer.buffer(serverContext.encrypt(resp.serialize())),
+								MqttQoS.AT_LEAST_ONCE, false, false);
+					}
+				}
+			} catch (Exception e) {
+				throw new RuntimeException(e);
+			}
+		});
+		awaitConnection(17);
+
+		Id peer = randomId();
+		Id originalId = randomId();
+		Id otherDeviceAcceptId = randomId();
+		long now = System.currentTimeMillis();
+		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
+				peer, peer, "hi", now, now, false, 0L,
+				originalId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+
+		CompletableFuture<Void> accepting = client.acceptFriendRequest(peer);
+		Runnable releasePuback = ackAcceptPublish.get(10, TimeUnit.SECONDS);
+
+		// Simulate another device's u/o FRIEND_REQUEST_ACCEPT echo marking the SAME request accepted before PUBACK.
+		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, now + 5L, now + 5L, otherDeviceAcceptId)
+				.toCompletionStage().toCompletableFuture()));
+
+		releasePuback.run();
+		await(accepting);
+
+		// Even though the other device's echo already marked accepted, this device must still add the friend contact.
+		assertEquals(1, contactMutateCalls.get());
+		Contact friend = await(client.getContact(peer)).orElseThrow();
+		assertEquals(Contact.Type.FRIEND, friend.getType());
+		// The concurrent device's acceptance messageId already recorded on the row is preserved.
+		FriendRequest saved = await(client.getFriendRequest(peer)).orElseThrow();
+		assertTrue(saved.isAccepted());
+		assertEquals(otherDeviceAcceptId, saved.getMessageId());
+	}
+
+	@Test
+	void concurrentAcceptResyncsAndRetriesAddWhenUnrelatedContactEditAdvancesRevision(Vertx vertx) throws Exception {
+		Id serviceId = Id.of(serviceKey.publicKey().bytes());
+		Id userId = Id.of(userKey.publicKey().bytes());
+		CryptoContext serverContext = new CryptoIdentity(serviceKey)
+				.createCryptoContext(Id.of(deviceKey.publicKey().bytes()));
+		CryptoContext selfContext = new CryptoIdentity(userKey).createCryptoContext(userId);
+		CompletableFuture<Runnable> ackAcceptPublish = new CompletableFuture<>();
+		AtomicInteger contactMutateCalls = new AtomicInteger();
+		AtomicInteger contactSyncCalls = new AtomicInteger();
+		Id unrelatedPeer = randomId();
+		Friend unrelatedFriend = new Friend(unrelatedPeer, selfContext.encrypt(new byte[Signature.PrivateKey.BYTES]), "other");
+
+		startClient(vertx, (endpoint, message) -> {
+			try {
+				BytesMessage bm = BytesMessage.parse(serverContext.decrypt(message.payload().getBytes()));
+				if (bm.getType() == Message.Type.HANDSHAKE_MESSAGE) {
+					ackAcceptPublish.complete(() -> endpoint.publishAcknowledge(
+							message.messageId(), MqttPubAckReasonCode.SUCCESS, MqttProperties.NO_PROPERTIES));
+				} else if (bm.getType() == Message.Type.CONTROL_MESSAGE && bm.getRecipient().equals(serviceId)) {
+					RpcRequest req = RpcRequest.parse(bm.getPayload());
+					endpoint.publishAcknowledge(message.messageId(), MqttPubAckReasonCode.SUCCESS, MqttProperties.NO_PROPERTIES);
+					RpcResponse response = null;
+					if (req.getMethod() == RpcMethod.CONTACT_MUTATE) {
+						int attempt = contactMutateCalls.incrementAndGet();
+						ContactMutation mutation = req.getParams();
+						if (attempt == 1) {
+							assertEquals(17, mutation.getRevision());
+							response = RpcResponse.error(req.getId(), RpcMethod.CONTACT_MUTATE,
+									RpcErrorCode.REVISION_OUT_DATE, "out of date");
+						} else {
+							assertEquals(18, mutation.getRevision());
+							response = RpcResponse.contactMutate(req.getId(), 19);
+						}
+					} else if (req.getMethod() == RpcMethod.CONTACT_SYNC) {
+						contactSyncCalls.incrementAndGet();
+						ContactSync delta = ContactSync.delta(18,
+								List.of(ContactMutation.add(17, unrelatedFriend.toOpaque(selfContext))));
+						response = RpcResponse.contactSync(req.getId(), delta);
+					}
+					if (response != null) {
+						BytesMessage resp = new BytesMessage(randomId(), userId, Message.Type.CONTROL_MESSAGE,
+								System.currentTimeMillis(), response.serialize());
+						resp.setFrom(serviceId);
+						endpoint.publish("d/i", io.vertx.core.buffer.Buffer.buffer(serverContext.encrypt(resp.serialize())),
+								MqttQoS.AT_LEAST_ONCE, false, false);
+					}
+				}
+			} catch (Exception e) {
+				throw new RuntimeException(e);
+			}
+		});
+		awaitConnection(17);
+
+		Id peer = randomId();
+		Id originalId = randomId();
+		Id otherDeviceAcceptId = randomId();
+		long now = System.currentTimeMillis();
+		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
+				peer, peer, "hi", now, now, false, 0L,
+				originalId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+
+		CompletableFuture<Void> accepting = client.acceptFriendRequest(peer);
+		Runnable releasePuback = ackAcceptPublish.get(10, TimeUnit.SECONDS);
+
+		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, now + 5L, now + 5L, otherDeviceAcceptId)
+				.toCompletionStage().toCompletableFuture()));
+
+		releasePuback.run();
+		await(accepting);
+
+		assertEquals(2, contactMutateCalls.get());
+		assertEquals(1, contactSyncCalls.get());
+		assertEquals(Contact.Type.FRIEND, await(client.getContact(peer)).orElseThrow().getType());
+		assertEquals(Contact.Type.FRIEND, await(client.getContact(unrelatedPeer)).orElseThrow().getType());
+	}
+
+	@Test
+	void concurrentAcceptSucceedsWithoutRetryWhenResyncShowsFriendAlreadyAdded(Vertx vertx) throws Exception {
+		Id serviceId = Id.of(serviceKey.publicKey().bytes());
+		Id userId = Id.of(userKey.publicKey().bytes());
+		CryptoContext serverContext = new CryptoIdentity(serviceKey)
+				.createCryptoContext(Id.of(deviceKey.publicKey().bytes()));
+		CryptoContext selfContext = new CryptoIdentity(userKey).createCryptoContext(userId);
+		CompletableFuture<Runnable> ackAcceptPublish = new CompletableFuture<>();
+		AtomicInteger contactMutateCalls = new AtomicInteger();
+		AtomicInteger contactSyncCalls = new AtomicInteger();
+		Id peer = randomId();
+		Friend syncedFriend = new Friend(peer, selfContext.encrypt(new byte[Signature.PrivateKey.BYTES]), null);
+
+		startClient(vertx, (endpoint, message) -> {
+			try {
+				BytesMessage bm = BytesMessage.parse(serverContext.decrypt(message.payload().getBytes()));
+				if (bm.getType() == Message.Type.HANDSHAKE_MESSAGE) {
+					ackAcceptPublish.complete(() -> endpoint.publishAcknowledge(
+							message.messageId(), MqttPubAckReasonCode.SUCCESS, MqttProperties.NO_PROPERTIES));
+				} else if (bm.getType() == Message.Type.CONTROL_MESSAGE && bm.getRecipient().equals(serviceId)) {
+					RpcRequest req = RpcRequest.parse(bm.getPayload());
+					endpoint.publishAcknowledge(message.messageId(), MqttPubAckReasonCode.SUCCESS, MqttProperties.NO_PROPERTIES);
+					RpcResponse response = null;
+					if (req.getMethod() == RpcMethod.CONTACT_MUTATE) {
+						contactMutateCalls.incrementAndGet();
+						response = RpcResponse.error(req.getId(), RpcMethod.CONTACT_MUTATE,
+								RpcErrorCode.REVISION_OUT_DATE, "out of date");
+					} else if (req.getMethod() == RpcMethod.CONTACT_SYNC) {
+						contactSyncCalls.incrementAndGet();
+						ContactSync delta = ContactSync.delta(18,
+								List.of(ContactMutation.add(17, syncedFriend.toOpaque(selfContext))));
+						response = RpcResponse.contactSync(req.getId(), delta);
+					}
+					if (response != null) {
+						BytesMessage resp = new BytesMessage(randomId(), userId, Message.Type.CONTROL_MESSAGE,
+								System.currentTimeMillis(), response.serialize());
+						resp.setFrom(serviceId);
+						endpoint.publish("d/i", io.vertx.core.buffer.Buffer.buffer(serverContext.encrypt(resp.serialize())),
+								MqttQoS.AT_LEAST_ONCE, false, false);
+					}
+				}
+			} catch (Exception e) {
+				throw new RuntimeException(e);
+			}
+		});
+		awaitConnection(17);
+
+		Id originalId = randomId();
+		Id otherDeviceAcceptId = randomId();
+		long now = System.currentTimeMillis();
+		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
+				peer, peer, "hi", now, now, false, 0L,
+				originalId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+
+		CompletableFuture<Void> accepting = client.acceptFriendRequest(peer);
+		Runnable releasePuback = ackAcceptPublish.get(10, TimeUnit.SECONDS);
+
+		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, now + 5L, now + 5L, otherDeviceAcceptId)
+				.toCompletionStage().toCompletableFuture()));
+
+		releasePuback.run();
+		await(accepting);
+
+		assertEquals(1, contactMutateCalls.get());
+		assertEquals(1, contactSyncCalls.get());
+		assertEquals(Contact.Type.FRIEND, await(client.getContact(peer)).orElseThrow().getType());
+	}
+
+	@Test
+	void concurrentAcceptFailsWhenRevisionStillConflictsWithoutFriend(Vertx vertx) throws Exception {
+		Id serviceId = Id.of(serviceKey.publicKey().bytes());
+		Id userId = Id.of(userKey.publicKey().bytes());
+		CryptoContext serverContext = new CryptoIdentity(serviceKey)
+				.createCryptoContext(Id.of(deviceKey.publicKey().bytes()));
+		CompletableFuture<Runnable> ackAcceptPublish = new CompletableFuture<>();
+		AtomicInteger contactMutateCalls = new AtomicInteger();
+		AtomicInteger contactSyncCalls = new AtomicInteger();
+
+		startClient(vertx, (endpoint, message) -> {
+			try {
+				BytesMessage bm = BytesMessage.parse(serverContext.decrypt(message.payload().getBytes()));
+				if (bm.getType() == Message.Type.HANDSHAKE_MESSAGE) {
+					ackAcceptPublish.complete(() -> endpoint.publishAcknowledge(
+							message.messageId(), MqttPubAckReasonCode.SUCCESS, MqttProperties.NO_PROPERTIES));
+				} else if (bm.getType() == Message.Type.CONTROL_MESSAGE && bm.getRecipient().equals(serviceId)) {
+					RpcRequest req = RpcRequest.parse(bm.getPayload());
+					endpoint.publishAcknowledge(message.messageId(), MqttPubAckReasonCode.SUCCESS, MqttProperties.NO_PROPERTIES);
+					RpcResponse response = null;
+					if (req.getMethod() == RpcMethod.CONTACT_MUTATE) {
+						contactMutateCalls.incrementAndGet();
+						response = RpcResponse.error(req.getId(), RpcMethod.CONTACT_MUTATE,
+								RpcErrorCode.REVISION_OUT_DATE, "out of date");
+					} else if (req.getMethod() == RpcMethod.CONTACT_SYNC) {
+						contactSyncCalls.incrementAndGet();
+						response = RpcResponse.contactSync(req.getId(), ContactSync.upToDate(17));
+					}
+					if (response != null) {
+						BytesMessage resp = new BytesMessage(randomId(), userId, Message.Type.CONTROL_MESSAGE,
+								System.currentTimeMillis(), response.serialize());
+						resp.setFrom(serviceId);
+						endpoint.publish("d/i", io.vertx.core.buffer.Buffer.buffer(serverContext.encrypt(resp.serialize())),
+								MqttQoS.AT_LEAST_ONCE, false, false);
+					}
+				}
+			} catch (Exception e) {
+				throw new RuntimeException(e);
+			}
+		});
+		awaitConnection(17);
+
+		Id peer = randomId();
+		Id originalId = randomId();
+		Id otherDeviceAcceptId = randomId();
+		long now = System.currentTimeMillis();
+		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
+				peer, peer, "hi", now, now, false, 0L,
+				originalId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+
+		CompletableFuture<Void> accepting = client.acceptFriendRequest(peer);
+		Runnable releasePuback = ackAcceptPublish.get(10, TimeUnit.SECONDS);
+
+		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, now + 5L, now + 5L, otherDeviceAcceptId)
+				.toCompletionStage().toCompletableFuture()));
+
+		releasePuback.run();
+		ExecutionException error = assertThrows(ExecutionException.class, () -> await(accepting));
+		assertInstanceOf(RevisionOutdateException.class, error.getCause());
+		assertEquals(3, contactMutateCalls.get());
+		assertEquals(3, contactSyncCalls.get());
 		assertTrue(await(client.getContact(peer)).isEmpty());
 	}
 

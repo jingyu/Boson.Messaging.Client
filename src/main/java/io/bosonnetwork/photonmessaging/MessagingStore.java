@@ -280,6 +280,11 @@ public interface MessagingStore {
 	 * <p>
 	 * A replacement overwrites every field, the initiator and the creation time included: there is
 	 * one record per user, and a new request replaces the old one whatever its direction or state.
+	 * However, unaccepted no-receipt writes ({@code !accepted && deliveryAt == 0}) with the same
+	 * {@code initiator} are ignored atomically when the stored row already carries the same
+	 * {@code messageId}, matches the original request {@code messageId} replaced when an incoming
+	 * request was accepted, or has an equal or newer {@code createdAt}, so overlapping or delayed
+	 * outbox/inbox replays cannot erase saved delivery receipts, acceptance state, or newer resends.
 	 * </p>
 	 *
 	 * @param friendRequest the friend request to store

@@ -853,6 +853,30 @@ public class DatabaseMessagingRepositoryTests {
 						assertEquals(DeliveryStatus.UNDELIVERED, bobResent.getDeliveryStatus());
 						assertEquals(0L, bobResent.getDeliveryAt());
 					});
+					// Mark resent delivered, then verify same-message replay and older same-initiator echo are ignored atomically.
+					return repo.updateFriendRequestDeliveryStatus(resentMessageId, DeliveryStatus.DELIVERED, null, 6100L);
+				})
+				.compose(v -> repo.putFriendRequest(new PhotonFriendRequest(bob, self, "resend", 5000L, 5000L, resentMessageId)))
+				.compose(v -> repo.putFriendRequest(new PhotonFriendRequest(bob, self, "stale old echo", 4000L, 4000L, Id.random())))
+				.compose(v -> repo.getFriendRequest(bob))
+				.compose(bobAfterReplay -> {
+					context.verify(() -> {
+						assertEquals(resentMessageId, bobAfterReplay.getMessageId());
+						assertEquals("resend", bobAfterReplay.getHello());
+						assertEquals(DeliveryStatus.DELIVERED, bobAfterReplay.getDeliveryStatus());
+						assertEquals(6100L, bobAfterReplay.getDeliveryAt());
+					});
+					// Reverse-direction request still replaces regardless of an older createdAt.
+					return repo.putFriendRequest(new PhotonFriendRequest(bob, bob, "reverse hello", 1000L, 1000L, Id.random()));
+				})
+				.compose(v -> repo.getFriendRequest(bob))
+				.compose(bobReversed -> {
+					context.verify(() -> {
+						assertFalse(bobReversed.isOutgoing());
+						assertEquals("reverse hello", bobReversed.getHello());
+						assertEquals(DeliveryStatus.UNDELIVERED, bobReversed.getDeliveryStatus());
+						assertEquals(0L, bobReversed.getDeliveryAt());
+					});
 					// Sender-of-accept update with mismatched expectedMessageId does not mutate carol's row.
 					return repo.updateFriendRequestAccepted(carol, Id.random(), 7000L, 7000L, incomingAcceptMessageId);
 				})
@@ -873,7 +897,7 @@ public class DatabaseMessagingRepositoryTests {
 					context.verify(() -> assertEquals(carol, updatedCarol));
 					return repo.getFriendRequest(carol);
 				})
-				.onComplete(context.succeeding(carolFr -> {
+				.compose(carolFr -> {
 					context.verify(() -> {
 						assertTrue(carolFr.isAccepted());
 						assertEquals(7000L, carolFr.getAcceptedAt());
@@ -882,6 +906,32 @@ public class DatabaseMessagingRepositoryTests {
 						assertEquals(DeliveryStatus.FEDERATION_REFUSED, carolFr.getDeliveryStatus());
 						assertEquals("refused", carolFr.getDeliveryReason());
 						assertEquals(8000L, carolFr.getDeliveryAt());
+					});
+					// Replaying the original incoming request (whether same createdAt=2000 or a later clamped
+					// createdAt=8500 from a future-skewed sender clock) must not erase acceptance or receipt.
+					return repo.putFriendRequest(new PhotonFriendRequest(carol, carol, "from carol", 2000, 8500, outgoingMessageId))
+							.compose(v -> repo.putFriendRequest(new PhotonFriendRequest(carol, carol, "from carol", 8500, 8500, outgoingMessageId)));
+				})
+				.compose(v -> repo.getFriendRequest(carol))
+				.compose(carolAfterReplay -> {
+					context.verify(() -> {
+						assertTrue(carolAfterReplay.isAccepted());
+						assertEquals(incomingAcceptMessageId, carolAfterReplay.getMessageId());
+						assertEquals(DeliveryStatus.FEDERATION_REFUSED, carolAfterReplay.getDeliveryStatus());
+						assertEquals("refused", carolAfterReplay.getDeliveryReason());
+						assertEquals(8000L, carolAfterReplay.getDeliveryAt());
+					});
+					// A genuinely newer incoming request (strictly greater createdAt) still replaces the row.
+					return repo.putFriendRequest(new PhotonFriendRequest(carol, carol, "from carol again", 9000, 9000, resentMessageId));
+				})
+				.compose(v -> repo.getFriendRequest(carol))
+				.onComplete(context.succeeding(carolNewer -> {
+					context.verify(() -> {
+						assertFalse(carolNewer.isAccepted());
+						assertEquals(resentMessageId, carolNewer.getMessageId());
+						assertEquals("from carol again", carolNewer.getHello());
+						assertEquals(DeliveryStatus.UNDELIVERED, carolNewer.getDeliveryStatus());
+						assertEquals(0L, carolNewer.getDeliveryAt());
 					});
 					context.completeNow();
 				}));

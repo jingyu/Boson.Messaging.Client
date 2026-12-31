@@ -169,9 +169,9 @@ public class SqlDialect {
 	public String upsertFriendRequest() {
 		return """
 				INSERT INTO friend_requests (id, initiator, hello, created_at, updated_at, accepted, accepted_at,
-						message_id, delivery_status, delivery_reason, delivery_at)
+						message_id, request_message_id, delivery_status, delivery_reason, delivery_at)
 				VALUES (#{id}, #{initiator}, #{hello}, #{createdAt}, #{updatedAt}, #{accepted}, #{acceptedAt},
-						#{messageId}, #{deliveryStatus}, #{deliveryReason}, #{deliveryAt})
+						#{messageId}, NULL, #{deliveryStatus}, #{deliveryReason}, #{deliveryAt})
 				ON CONFLICT (id) DO UPDATE SET
 					initiator = EXCLUDED.initiator,
 					hello = EXCLUDED.hello,
@@ -180,9 +180,17 @@ public class SqlDialect {
 					accepted = EXCLUDED.accepted,
 					accepted_at = EXCLUDED.accepted_at,
 					message_id = EXCLUDED.message_id,
+					request_message_id = NULL,
 					delivery_status = EXCLUDED.delivery_status,
 					delivery_reason = EXCLUDED.delivery_reason,
 					delivery_at = EXCLUDED.delivery_at
+				WHERE EXCLUDED.accepted = TRUE
+					OR EXCLUDED.delivery_at > 0
+					OR EXCLUDED.initiator != friend_requests.initiator
+					OR (EXCLUDED.message_id != friend_requests.message_id
+						AND (friend_requests.request_message_id IS NULL
+							OR EXCLUDED.message_id != friend_requests.request_message_id)
+						AND EXCLUDED.created_at > friend_requests.created_at)
 				""";
 	}
 
@@ -218,6 +226,7 @@ public class SqlDialect {
 				UPDATE friend_requests SET accepted = TRUE,
 					accepted_at = #{acceptedAt},
 					updated_at = #{updatedAt},
+					request_message_id = #{expectedMessageId},
 					message_id = #{messageId},
 					delivery_status = 0,
 					delivery_reason = NULL,

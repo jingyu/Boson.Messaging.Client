@@ -85,6 +85,8 @@ class EarlyDeliveryReceiptTests {
 	private boolean foreignPutCompletion;
 	private Promise<Void> putGate;
 	private Promise<Void> friendPutGate;
+	private Promise<Void> secondFriendPutGate;
+	private int friendPuts;
 	private final List<String> events = new ArrayList<>();
 	private int updates;
 	private int friendUpdates;
@@ -123,8 +125,10 @@ class EarlyDeliveryReceiptTests {
 
 			@Override
 			public Future<Void> putFriendRequest(StoredFriendRequest request) {
-				Future<Void> stored = friendPutGate == null ? super.putFriendRequest(request) :
-						friendPutGate.future().compose(v -> super.putFriendRequest(request));
+				int call = ++friendPuts;
+				Promise<Void> gate = call == 2 && secondFriendPutGate != null ? secondFriendPutGate : friendPutGate;
+				Future<Void> stored = gate == null ? super.putFriendRequest(request) :
+						gate.future().compose(v -> super.putFriendRequest(request));
 				if (!foreignPutCompletion)
 					return stored;
 				Promise<Void> completed = Promise.promise();
@@ -656,19 +660,54 @@ class EarlyDeliveryReceiptTests {
 						assertEquals(DeliveryStatus.DELIVERED, afterReplay.deliveryStatus());
 						assertEquals(150L, afterReplay.deliveryAt());
 					});
-					// Resend with a new messageId replaces the row and resets delivery fields.
+					// Resend with a new messageId and newer createdAt replaces the row and resets delivery fields.
 					return outboxHandshake(resendId, recipient, resend);
 				})
+				.compose(v -> client.processDeliveryReceipt(new MessageDeliveryReceipt(resendId, DeliveryStatus.DELIVERED, null, 250L)))
+				// A delayed older echo arriving after the newer resend must not replace it or clear its receipt.
+				.compose(v -> outboxHandshake(firstId, recipient, first))
 				.compose(v -> store.getFriendRequest(recipient))
 				.map(afterResend -> {
 					context.verify(() -> {
 						assertEquals(resendId, afterResend.messageId());
 						assertEquals("hello again", afterResend.hello());
-						assertEquals(DeliveryStatus.UNDELIVERED, afterResend.deliveryStatus());
-						assertEquals(0L, afterResend.deliveryAt());
+						assertEquals(DeliveryStatus.DELIVERED, afterResend.deliveryStatus());
+						assertEquals(250L, afterResend.deliveryAt());
 					});
 					return (Void) null;
 				})).onComplete(context.succeedingThenComplete());
+	}
+
+	@Test
+	void overlappingOutboxFriendRequestEchoesPreserveSavedReceipt(VertxTestContext context) {
+		Id recipient = Id.random();
+		Id messageId = Id.random();
+		Handshake first = Handshake.friendRequest("hello", 100L);
+		secondFriendPutGate = Promise.promise();
+		run(() -> {
+			// Start two overlapping deliveries of the same outbox envelope; the second blocks
+			// right before its store write until after the first write and receipt have completed.
+			Future<Void> copy1 = outboxHandshake(messageId, recipient, first);
+			Future<Void> copy2 = outboxHandshake(messageId, recipient, first);
+			return copy1
+					.compose(v -> client.processDeliveryReceipt(new MessageDeliveryReceipt(messageId, DeliveryStatus.DELIVERED, null, 150L)))
+					.compose(v -> awaitFriendReceipt())
+					.compose(v -> {
+						context.verify(() -> assertFalse(copy2.isComplete()));
+						secondFriendPutGate.complete();
+						return copy2;
+					})
+					.compose(v -> store.getFriendRequest(recipient))
+					.map(saved -> {
+						context.verify(() -> {
+							assertEquals(2, friendPuts);
+							assertEquals(messageId, saved.messageId());
+							assertEquals(DeliveryStatus.DELIVERED, saved.deliveryStatus());
+							assertEquals(150L, saved.deliveryAt());
+						});
+						return (Void) null;
+					});
+		}).onComplete(context.succeedingThenComplete());
 	}
 
 	@Test
@@ -718,6 +757,91 @@ class EarlyDeliveryReceiptTests {
 					});
 					return (Void) null;
 				})).onComplete(context.succeedingThenComplete());
+	}
+
+	@Test
+	void replayedIncomingRequestBeforeContactSyncPreservesAcceptanceAndReceipt(VertxTestContext context) {
+		Id peer = Id.random();
+		Id origRequestId = Id.random();
+		Id acceptId = Id.random();
+		// Future-skewed sender timestamp so notInTheFuture() clamps createdAt to local now on receipt.
+		long skewedSentAt = System.currentTimeMillis() + 60_000L;
+		Handshake incomingRequest = Handshake.friendRequest("hi", skewedSentAt);
+		incomingRequest.setFrom(peer);
+		Handshake acceptEcho = Handshake.friendRequestAccept(new byte[Signature.PrivateKey.BYTES], System.currentTimeMillis());
+
+		// Also verify persisted acceptance with an empty in-memory state and a future-skewed clock.
+		Id peerCold = Id.random();
+		Id coldRequestId = Id.random();
+		Id coldAcceptId = Id.random();
+		Handshake coldReplay = Handshake.friendRequest("hi cold", skewedSentAt);
+		coldReplay.setFrom(peerCold);
+
+		run(() -> invokeProcessHandshake(origRequestId, incomingRequest)
+				.compose(v -> {
+					// Pause a replay inside contact(peer) BEFORE acceptance is persisted.
+					delayedContact = peer;
+					contactGate = Promise.promise();
+					Future<Void> pausedReplay = invokeProcessHandshake(origRequestId, incomingRequest);
+					return outboxHandshake(acceptId, peer, acceptEcho)
+							.compose(vv -> client.processDeliveryReceipt(
+									new MessageDeliveryReceipt(acceptId, DeliveryStatus.DELIVERED, null, 150L)))
+							.compose(vv -> awaitFriendReceipt())
+							.compose(vv -> {
+								// Advance local clock so when the paused replay resumes it clamps createdAt later.
+								Promise<Void> pause = Promise.promise();
+								clientContext.owner().setTimer(25, tid -> pause.complete());
+								return pause.future();
+							})
+							.compose(vv -> {
+								context.verify(() -> assertFalse(pausedReplay.isComplete()));
+								contactGate.complete();
+								return pausedReplay;
+							});
+				})
+				.compose(v -> {
+					long t0 = System.currentTimeMillis() - 100L;
+					return store.putFriendRequest(new StoredFriendRequest(
+							peerCold, peerCold, "hi cold", t0, t0, false, 0L,
+							coldRequestId, DeliveryStatus.UNDELIVERED, null, 0L))
+							.compose(vv -> store.updateFriendRequestAccepted(peerCold, coldRequestId, t0 + 10L, t0 + 10L, coldAcceptId))
+							.compose(updated -> {
+								context.verify(() -> assertTrue(updated));
+								return store.updateFriendRequestDeliveryStatus(coldAcceptId, DeliveryStatus.DELIVERED, null, 650L);
+							})
+							.compose(vv -> invokeProcessHandshake(coldRequestId, coldReplay));
+				})
+				.compose(v -> drainListeners())
+				.compose(v -> Future.all(store.getFriendRequest(peer), store.getFriendRequest(peerCold)))
+				.map(cf -> {
+					StoredFriendRequest savedPaused = cf.resultAt(0);
+					StoredFriendRequest savedCold = cf.resultAt(1);
+					context.verify(() -> {
+						assertTrue(savedPaused.accepted());
+						assertEquals(acceptId, savedPaused.messageId());
+						assertEquals(DeliveryStatus.DELIVERED, savedPaused.deliveryStatus());
+						assertEquals(150L, savedPaused.deliveryAt());
+
+						assertTrue(savedCold.accepted());
+						assertEquals(coldAcceptId, savedCold.messageId());
+						assertEquals(DeliveryStatus.DELIVERED, savedCold.deliveryStatus());
+						assertEquals(650L, savedCold.deliveryAt());
+					});
+					return (Void) null;
+				})).onComplete(context.succeedingThenComplete());
+	}
+
+	private Future<Void> invokeProcessHandshake(Id messageId, Handshake handshake) {
+		try {
+			java.lang.reflect.Method method = PhotonMessagingClient.class.getDeclaredMethod("processHandshake",
+					Id.class, Handshake.class);
+			method.setAccessible(true);
+			@SuppressWarnings("unchecked")
+			Future<Void> f = (Future<Void>) method.invoke(client, messageId, handshake);
+			return f;
+		} catch (Exception e) {
+			return Future.failedFuture(e);
+		}
 	}
 
 	@Test
