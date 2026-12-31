@@ -170,8 +170,8 @@ class PhotonMessagingClientMqtt5Tests {
 		Id peer = randomId();
 		Id incomingMessageId = randomId();
 		long now = System.currentTimeMillis();
-		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(peer, peer, "hi", now, now, false, 0L,
-				incomingMessageId, DeliveryStatus.UNDELIVERED, null, 0L))
+		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(peer, peer, "hi", now, now, false, null, 0L,
+				incomingMessageId, null, DeliveryStatus.UNDELIVERED, null, 0L))
 				.toCompletionStage().toCompletableFuture());
 
 		ExecutionException failure = assertThrows(ExecutionException.class,
@@ -268,8 +268,8 @@ class PhotonMessagingClientMqtt5Tests {
 		Id peerId = Id.of(peerKey.publicKey().bytes());
 		Id userId = Id.of(userKey.publicKey().bytes());
 		long now = System.currentTimeMillis();
-		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(peerId, peerId, "hi", now, now, false, 0L,
-				randomId(), DeliveryStatus.UNDELIVERED, null, 0L))
+		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(peerId, peerId, "hi", now, now, false, null, 0L,
+				randomId(), null, DeliveryStatus.UNDELIVERED, null, 0L))
 				.toCompletionStage().toCompletableFuture());
 
 		// Two unconfirmed accept attempts (e.g. lost or rejected PUBACK) must carry the exact same session key.
@@ -365,16 +365,16 @@ class PhotonMessagingClientMqtt5Tests {
 		Id replacementId = randomId();
 		long now = System.currentTimeMillis();
 		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
-				peer, peer, "first", now, now, false, 0L,
-				originalId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+				peer, peer, "first", now, now, false, null, 0L,
+				originalId, null, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
 
 		CompletableFuture<Void> accepting = client.acceptFriendRequest(peer);
 		Runnable releasePuback = ackPublish.get(10, TimeUnit.SECONDS);
 
 		// While acceptFriendRequest waits for PUBACK, the stored request is replaced by a new incoming one.
 		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
-				peer, peer, "replacement", now + 100L, now + 100L, false, 0L,
-				replacementId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+				peer, peer, "replacement", now + 100L, now + 100L, false, null, 0L,
+				replacementId, null, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
 
 		releasePuback.run();
 		await(accepting);
@@ -425,14 +425,14 @@ class PhotonMessagingClientMqtt5Tests {
 		Id otherDeviceAcceptId = randomId();
 		long now = System.currentTimeMillis();
 		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
-				peer, peer, "hi", now, now, false, 0L,
-				originalId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+				peer, peer, "hi", now, now, false, null, 0L,
+				originalId, null, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
 
 		CompletableFuture<Void> accepting = client.acceptFriendRequest(peer);
 		Runnable releasePuback = ackAcceptPublish.get(10, TimeUnit.SECONDS);
 
 		// Simulate another device's u/o FRIEND_REQUEST_ACCEPT echo marking the SAME request accepted before PUBACK.
-		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, now + 5L, now + 5L, otherDeviceAcceptId)
+		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, userId, now + 5L, now + 5L, otherDeviceAcceptId)
 				.toCompletionStage().toCompletableFuture()));
 
 		releasePuback.run();
@@ -507,13 +507,13 @@ class PhotonMessagingClientMqtt5Tests {
 		Id otherDeviceAcceptId = randomId();
 		long now = System.currentTimeMillis();
 		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
-				peer, peer, "hi", now, now, false, 0L,
-				originalId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+				peer, peer, "hi", now, now, false, null, 0L,
+				originalId, null, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
 
 		CompletableFuture<Void> accepting = client.acceptFriendRequest(peer);
 		Runnable releasePuback = ackAcceptPublish.get(10, TimeUnit.SECONDS);
 
-		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, now + 5L, now + 5L, otherDeviceAcceptId)
+		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, userId, now + 5L, now + 5L, otherDeviceAcceptId)
 				.toCompletionStage().toCompletableFuture()));
 
 		releasePuback.run();
@@ -576,13 +576,13 @@ class PhotonMessagingClientMqtt5Tests {
 		Id otherDeviceAcceptId = randomId();
 		long now = System.currentTimeMillis();
 		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
-				peer, peer, "hi", now, now, false, 0L,
-				originalId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+				peer, peer, "hi", now, now, false, null, 0L,
+				originalId, null, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
 
 		CompletableFuture<Void> accepting = client.acceptFriendRequest(peer);
 		Runnable releasePuback = ackAcceptPublish.get(10, TimeUnit.SECONDS);
 
-		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, now + 5L, now + 5L, otherDeviceAcceptId)
+		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, userId, now + 5L, now + 5L, otherDeviceAcceptId)
 				.toCompletionStage().toCompletableFuture()));
 
 		releasePuback.run();
@@ -640,13 +640,13 @@ class PhotonMessagingClientMqtt5Tests {
 		Id otherDeviceAcceptId = randomId();
 		long now = System.currentTimeMillis();
 		await(store.putFriendRequest(new MessagingStore.StoredFriendRequest(
-				peer, peer, "hi", now, now, false, 0L,
-				originalId, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
+				peer, peer, "hi", now, now, false, null, 0L,
+				originalId, null, DeliveryStatus.UNDELIVERED, null, 0L)).toCompletionStage().toCompletableFuture());
 
 		CompletableFuture<Void> accepting = client.acceptFriendRequest(peer);
 		Runnable releasePuback = ackAcceptPublish.get(10, TimeUnit.SECONDS);
 
-		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, now + 5L, now + 5L, otherDeviceAcceptId)
+		assertTrue(await(store.updateFriendRequestAccepted(peer, originalId, userId, now + 5L, now + 5L, otherDeviceAcceptId)
 				.toCompletionStage().toCompletableFuture()));
 
 		releasePuback.run();

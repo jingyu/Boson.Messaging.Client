@@ -52,11 +52,14 @@ public class PhotonFriendRequestTests {
 		assertEquals(userId, fr.getUserId());
 		assertEquals(initiatorId, fr.getInitiatorId());
 		assertEquals("Hello", fr.getHello());
+		assertNull(fr.getIncomingMessageId());
+		assertEquals(messageId, fr.getOutgoingMessageId());
 		assertEquals(messageId, fr.getMessageId());
 		assertEquals(DeliveryStatus.UNDELIVERED, fr.getDeliveryStatus());
 		assertNull(fr.getDeliveryReason());
 		assertEquals(0, fr.getDeliveryAt());
 		assertFalse(fr.isAccepted());
+		assertNull(fr.getAcceptedBy());
 		assertFalse(fr.isExpired());
 		assertEquals(0, fr.getAcceptedAt());
 		assertThat(fr.getCreatedAt()).isBetween(before, after);
@@ -83,14 +86,20 @@ public class PhotonFriendRequestTests {
 
 	@Test
 	void restoredStateIsKept() {
-		Id messageId = Id.random();
-		PhotonFriendRequest fr = new PhotonFriendRequest(Id.random(), Id.random(), "Hello",
-				1000, 3000, true, 3000, messageId, DeliveryStatus.DELIVERED, "ok", 4000);
+		Id peer = Id.random();
+		Id self = Id.random();
+		Id incomingId = Id.random();
+		Id outgoingId = Id.random();
+		PhotonFriendRequest fr = new PhotonFriendRequest(peer, peer, "Hello",
+				1000, 3000, true, self, 3000, incomingId, outgoingId, DeliveryStatus.DELIVERED, "ok", 4000);
 		assertTrue(fr.isAccepted());
+		assertEquals(self, fr.getAcceptedBy());
 		assertEquals(1000, fr.getCreatedAt());
 		assertEquals(3000, fr.getUpdatedAt());
 		assertEquals(3000, fr.getAcceptedAt());
-		assertEquals(messageId, fr.getMessageId());
+		assertEquals(incomingId, fr.getIncomingMessageId());
+		assertEquals(outgoingId, fr.getOutgoingMessageId());
+		assertEquals(outgoingId, fr.getMessageId());
 		assertEquals(DeliveryStatus.DELIVERED, fr.getDeliveryStatus());
 		assertEquals("ok", fr.getDeliveryReason());
 		assertEquals(4000, fr.getDeliveryAt());
@@ -98,14 +107,17 @@ public class PhotonFriendRequestTests {
 
 	@Test
 	void acceptMarksNow() {
+		Id peer = Id.random();
+		Id self = Id.random();
 		long created = System.currentTimeMillis() - 60_000;
-		PhotonFriendRequest fr = new PhotonFriendRequest(Id.random(), Id.random(), "Hello", created, created, Id.random());
+		PhotonFriendRequest fr = new PhotonFriendRequest(peer, self, "Hello", created, created, Id.random());
 
 		long before = System.currentTimeMillis();
-		fr.accept();
+		fr.accept(peer);
 		long after = System.currentTimeMillis();
 
 		assertTrue(fr.isAccepted());
+		assertEquals(peer, fr.getAcceptedBy());
 		assertThat(fr.getAcceptedAt()).isBetween(before, after);
 		assertEquals(fr.getAcceptedAt(), fr.getUpdatedAt());
 		assertEquals(created, fr.getCreatedAt());
@@ -113,31 +125,41 @@ public class PhotonFriendRequestTests {
 
 	@Test
 	void acceptAtTakesTheGivenTime() {
+		Id peer = Id.random();
+		Id self = Id.random();
 		Id originalMessageId = Id.random();
-		PhotonFriendRequest fr = new PhotonFriendRequest(Id.random(), Id.random(), "Hello", 1000, 1000,
-				false, 0, originalMessageId, DeliveryStatus.DELIVERED, null, 1500);
-		fr.accept(5000);
+		PhotonFriendRequest fr = new PhotonFriendRequest(peer, self, "Hello", 1000, 1000,
+				false, null, 0, null, originalMessageId, DeliveryStatus.DELIVERED, null, 1500);
+		fr.accept(peer, 5000);
 
 		assertTrue(fr.isAccepted());
+		assertEquals(peer, fr.getAcceptedBy());
 		assertEquals(5000, fr.getAcceptedAt());
 		assertEquals(5000, fr.getUpdatedAt());
 		assertEquals(1000, fr.getCreatedAt());
+		assertNull(fr.getIncomingMessageId());
+		assertEquals(originalMessageId, fr.getOutgoingMessageId());
 		assertEquals(originalMessageId, fr.getMessageId());
 		assertEquals(DeliveryStatus.DELIVERED, fr.getDeliveryStatus());
 		assertEquals(1500, fr.getDeliveryAt());
 	}
 
 	@Test
-	void acceptWithMessageIdReplacesMessageIdAndResetsDeliveryState() {
-		Id originalMessageId = Id.random();
+	void acceptWithMessageIdSetsOutgoingAcceptIdWhilePreservingIncomingId() {
+		Id peer = Id.random();
+		Id self = Id.random();
+		Id incomingMessageId = Id.random();
 		Id acceptMessageId = Id.random();
-		PhotonFriendRequest fr = new PhotonFriendRequest(Id.random(), Id.random(), "Hello", 1000, 1000,
-				false, 0, originalMessageId, DeliveryStatus.DELIVERED, "previous", 1500);
-		fr.accept(5000, acceptMessageId);
+		PhotonFriendRequest fr = new PhotonFriendRequest(peer, peer, "Hello", 1000, 1000,
+				false, null, 0, incomingMessageId, null, DeliveryStatus.DELIVERED, "previous", 1500);
+		fr.accept(self, 5000, acceptMessageId);
 
 		assertTrue(fr.isAccepted());
+		assertEquals(self, fr.getAcceptedBy());
 		assertEquals(5000, fr.getAcceptedAt());
 		assertEquals(5000, fr.getUpdatedAt());
+		assertEquals(incomingMessageId, fr.getIncomingMessageId());
+		assertEquals(acceptMessageId, fr.getOutgoingMessageId());
 		assertEquals(acceptMessageId, fr.getMessageId());
 		assertEquals(DeliveryStatus.UNDELIVERED, fr.getDeliveryStatus());
 		assertNull(fr.getDeliveryReason());
@@ -175,15 +197,17 @@ public class PhotonFriendRequestTests {
 
 	@Test
 	void acceptedRequestNeverExpires() {
+		Id peer = Id.random();
+		Id self = Id.random();
 		long longAgo = System.currentTimeMillis() - 4 * WEEK;
-		PhotonFriendRequest fr = new PhotonFriendRequest(Id.random(), Id.random(), "Hello",
-				longAgo, longAgo, true, longAgo, Id.random());
+		PhotonFriendRequest fr = new PhotonFriendRequest(peer, self, "Hello",
+				longAgo, longAgo, true, peer, longAgo, null, Id.random(), DeliveryStatus.UNDELIVERED, null, 0);
 		assertFalse(fr.isExpired());
 
-		PhotonFriendRequest acceptedLate = new PhotonFriendRequest(Id.random(), Id.random(), "Hello",
+		PhotonFriendRequest acceptedLate = new PhotonFriendRequest(peer, self, "Hello",
 				longAgo, longAgo, Id.random());
 		assertTrue(acceptedLate.isExpired());
-		acceptedLate.accept(longAgo + 1);
+		acceptedLate.accept(peer, longAgo + 1);
 		assertFalse(acceptedLate.isExpired());
 	}
 
@@ -195,25 +219,33 @@ public class PhotonFriendRequestTests {
 		// The record's user is always the other side; the initiator says who sent it.
 		PhotonFriendRequest outgoing = new PhotonFriendRequest(other, self, "Hello", Id.random());
 		assertTrue(outgoing.isOutgoing());
+		assertNull(outgoing.getIncomingMessageId());
+		assertEquals(outgoing.getMessageId(), outgoing.getOutgoingMessageId());
 
 		PhotonFriendRequest incoming = new PhotonFriendRequest(other, other, "Hello", Id.random());
 		assertFalse(incoming.isOutgoing());
+		assertEquals(incoming.getMessageId(), incoming.getIncomingMessageId());
+		assertNull(incoming.getOutgoingMessageId());
 
 		// Accepting does not change the direction.
-		outgoing.accept();
-		incoming.accept();
+		outgoing.accept(other);
+		incoming.accept(self, System.currentTimeMillis(), Id.random());
 		assertTrue(outgoing.isOutgoing());
 		assertFalse(incoming.isOutgoing());
+		assertEquals(other, outgoing.getAcceptedBy());
+		assertEquals(self, incoming.getAcceptedBy());
 	}
 
 	@Test
 	void expiryAtAGivenTime() {
-		PhotonFriendRequest fr = new PhotonFriendRequest(Id.random(), Id.random(), "Hello", 1000, 1000, Id.random());
+		Id peer = Id.random();
+		Id self = Id.random();
+		PhotonFriendRequest fr = new PhotonFriendRequest(peer, self, "Hello", 1000, 1000, Id.random());
 		assertFalse(fr.isExpiredAt(1000));
 		assertFalse(fr.isExpiredAt(1000 + WEEK - 1));
 		assertTrue(fr.isExpiredAt(1000 + WEEK));
 
-		fr.accept(2000);
+		fr.accept(peer, 2000);
 		assertFalse(fr.isExpiredAt(1000 + 2 * WEEK));
 	}
 

@@ -540,11 +540,12 @@ public abstract class DatabaseStore implements VertxDatabase, MessagingStore {
 	}
 
 	@Override
-	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, long acceptedAt, long updatedAt) {
+	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, Id acceptedBy,
+													   long acceptedAt, long updatedAt) {
 		return withTransaction(c ->
 				forUpdate(c, getDialect().updateFriendRequestAccepted())
 						.execute(Map.of("id", userId.bytesUnsafe(), "expectedMessageId", expectedMessageId.bytesUnsafe(),
-								"acceptedAt", acceptedAt, "updatedAt", updatedAt))
+								"acceptedBy", acceptedBy.bytesUnsafe(), "acceptedAt", acceptedAt, "updatedAt", updatedAt))
 						.map(this::hasAffectedRows)
 		).recover(e -> {
 			getLogger().error("Failed to mark friend request accepted for {}", userId, e);
@@ -553,12 +554,12 @@ public abstract class DatabaseStore implements VertxDatabase, MessagingStore {
 	}
 
 	@Override
-	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, long acceptedAt, long updatedAt,
-													   Id acceptMessageId) {
+	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, Id acceptedBy,
+													   long acceptedAt, long updatedAt, Id acceptMessageId) {
 		return withTransaction(c ->
 				forUpdate(c, getDialect().updateFriendRequestAcceptedWithMessageId())
 						.execute(Map.of("id", userId.bytesUnsafe(), "expectedMessageId", expectedMessageId.bytesUnsafe(),
-								"acceptedAt", acceptedAt, "updatedAt", updatedAt,
+								"acceptedBy", acceptedBy.bytesUnsafe(), "acceptedAt", acceptedAt, "updatedAt", updatedAt,
 								"messageId", acceptMessageId.bytesUnsafe()))
 						.map(this::hasAffectedRows)
 		).recover(e -> {
@@ -863,8 +864,10 @@ public abstract class DatabaseStore implements VertxDatabase, MessagingStore {
 		params.put("createdAt", request.createdAt());
 		params.put("updatedAt", request.updatedAt());
 		params.put("accepted", request.accepted());
+		params.put("acceptedBy", request.acceptedBy() != null ? request.acceptedBy().bytesUnsafe() : null);
 		params.put("acceptedAt", request.acceptedAt());
-		params.put("messageId", request.messageId().bytesUnsafe());
+		params.put("incomingMessageId", request.incomingMessageId() != null ? request.incomingMessageId().bytesUnsafe() : null);
+		params.put("outgoingMessageId", request.outgoingMessageId() != null ? request.outgoingMessageId().bytesUnsafe() : null);
 		params.put("deliveryStatus", request.deliveryStatus().value());
 		params.put("deliveryReason", request.deliveryReason());
 		params.put("deliveryAt", request.deliveryAt());
@@ -878,15 +881,18 @@ public abstract class DatabaseStore implements VertxDatabase, MessagingStore {
 		long createdAt = row.getLong("created_at");
 		long updatedAt = row.getLong("updated_at");
 		boolean accepted = getBoolean(row, "accepted");
+		Id acceptedBy = getId(row, "accepted_by");
 		long acceptedAt = row.getLong("accepted_at");
-		Id messageId = Objects.requireNonNull(getId(row, "message_id"));
+		Id incomingMessageId = getId(row, "incoming_message_id");
+		Id outgoingMessageId = getId(row, "outgoing_message_id");
 		int status = row.getInteger("delivery_status");
 		DeliveryStatus deliveryStatus = DeliveryStatus.valueOf(status);
 		String deliveryReason = row.getString("delivery_reason");
 		long deliveryAt = row.getLong("delivery_at");
 
-		return new StoredFriendRequest(userId, initiatorId, hello, createdAt, updatedAt, accepted, acceptedAt,
-				messageId, deliveryStatus, deliveryReason, deliveryAt);
+		return new StoredFriendRequest(userId, initiatorId, hello, createdAt, updatedAt,
+				accepted, acceptedBy, acceptedAt, incomingMessageId, outgoingMessageId,
+				deliveryStatus, deliveryReason, deliveryAt);
 	}
 
 	private Map<String, @Nullable Object> paramsFromContact(StoredContact contact) {

@@ -168,29 +168,33 @@ public class SqlDialect {
 	// Friend Requests
 	public String upsertFriendRequest() {
 		return """
-				INSERT INTO friend_requests (id, initiator, hello, created_at, updated_at, accepted, accepted_at,
-						message_id, request_message_id, delivery_status, delivery_reason, delivery_at)
-				VALUES (#{id}, #{initiator}, #{hello}, #{createdAt}, #{updatedAt}, #{accepted}, #{acceptedAt},
-						#{messageId}, NULL, #{deliveryStatus}, #{deliveryReason}, #{deliveryAt})
+				INSERT INTO friend_requests (id, initiator, hello, created_at, updated_at, accepted, accepted_by, accepted_at,
+						incoming_message_id, outgoing_message_id, delivery_status, delivery_reason, delivery_at)
+				VALUES (#{id}, #{initiator}, #{hello}, #{createdAt}, #{updatedAt}, #{accepted}, #{acceptedBy}, #{acceptedAt},
+						#{incomingMessageId}, #{outgoingMessageId}, #{deliveryStatus}, #{deliveryReason}, #{deliveryAt})
 				ON CONFLICT (id) DO UPDATE SET
 					initiator = EXCLUDED.initiator,
 					hello = EXCLUDED.hello,
 					created_at = EXCLUDED.created_at,
 					updated_at = EXCLUDED.updated_at,
 					accepted = EXCLUDED.accepted,
+					accepted_by = EXCLUDED.accepted_by,
 					accepted_at = EXCLUDED.accepted_at,
-					message_id = EXCLUDED.message_id,
-					request_message_id = NULL,
+					incoming_message_id = EXCLUDED.incoming_message_id,
+					outgoing_message_id = EXCLUDED.outgoing_message_id,
 					delivery_status = EXCLUDED.delivery_status,
 					delivery_reason = EXCLUDED.delivery_reason,
 					delivery_at = EXCLUDED.delivery_at
 				WHERE EXCLUDED.accepted = TRUE
 					OR EXCLUDED.delivery_at > 0
 					OR EXCLUDED.initiator != friend_requests.initiator
-					OR (EXCLUDED.message_id != friend_requests.message_id
-						AND (friend_requests.request_message_id IS NULL
-							OR EXCLUDED.message_id != friend_requests.request_message_id)
-						AND EXCLUDED.created_at > friend_requests.created_at)
+					OR (EXCLUDED.created_at > friend_requests.created_at
+						AND (EXCLUDED.incoming_message_id IS NULL
+							OR friend_requests.incoming_message_id IS NULL
+							OR EXCLUDED.incoming_message_id != friend_requests.incoming_message_id)
+						AND (EXCLUDED.outgoing_message_id IS NULL
+							OR friend_requests.outgoing_message_id IS NULL
+							OR EXCLUDED.outgoing_message_id != friend_requests.outgoing_message_id))
 				""";
 	}
 
@@ -199,7 +203,7 @@ public class SqlDialect {
 	}
 
 	public String selectFriendRequestUserIdByMessageId() {
-		return "SELECT id FROM friend_requests WHERE message_id = #{messageId} AND (initiator != id OR accepted = TRUE)";
+		return "SELECT id FROM friend_requests WHERE outgoing_message_id = #{messageId}";
 	}
 
 	public String updateFriendRequestDeliveryStatus() {
@@ -207,7 +211,7 @@ public class SqlDialect {
 				UPDATE friend_requests SET delivery_status = #{deliveryStatus},
 					delivery_reason = #{deliveryReason},
 					delivery_at = #{deliveryAt}
-				WHERE message_id = #{messageId} AND (initiator != id OR accepted = TRUE)
+				WHERE outgoing_message_id = #{messageId}
 				RETURNING id
 				""";
 	}
@@ -215,23 +219,24 @@ public class SqlDialect {
 	public String updateFriendRequestAccepted() {
 		return """
 				UPDATE friend_requests SET accepted = TRUE,
+					accepted_by = #{acceptedBy},
 					accepted_at = #{acceptedAt},
 					updated_at = #{updatedAt}
-				WHERE id = #{id} AND message_id = #{expectedMessageId} AND accepted = FALSE
+				WHERE id = #{id} AND outgoing_message_id = #{expectedMessageId} AND accepted = FALSE
 				""";
 	}
 
 	public String updateFriendRequestAcceptedWithMessageId() {
 		return """
 				UPDATE friend_requests SET accepted = TRUE,
+					accepted_by = #{acceptedBy},
 					accepted_at = #{acceptedAt},
 					updated_at = #{updatedAt},
-					request_message_id = #{expectedMessageId},
-					message_id = #{messageId},
+					outgoing_message_id = #{messageId},
 					delivery_status = 0,
 					delivery_reason = NULL,
 					delivery_at = 0
-				WHERE id = #{id} AND message_id = #{expectedMessageId} AND accepted = FALSE
+				WHERE id = #{id} AND incoming_message_id = #{expectedMessageId} AND accepted = FALSE
 				""";
 	}
 

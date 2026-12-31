@@ -640,16 +640,16 @@ public class PhotonMessagingClient implements MessagingClient {
 			Handshake hs = Handshake.friendRequestAccept(sessionKey, now);
 
 			return context.call(() -> {
-				Id expectedMessageId = request.getMessageId();
+				Id expectedMessageId = Objects.requireNonNull(request.getIncomingMessageId());
 				Id messageId = DeviceOriginated.generateId(getDeviceId(), now);
 				PhotonMessage<Handshake> message = new PhotonMessage<>(messageId,
 						userId, Message.Type.HANDSHAKE_MESSAGE, now, hs);
 				log.trace("Sending friend request accept to {}", userId);
 				return sendMessageInternal(message).compose(packetId -> context.onContext(message.getFuture())).compose(ack -> {
-					request.accept(System.currentTimeMillis(), messageId);
+					request.accept(getUserId(), System.currentTimeMillis(), messageId);
 					log.trace("Friend request accept sent to {}", userId);
 					return context.onContext(repository.updateFriendRequestAccepted(userId, expectedMessageId,
-							request.getAcceptedAt(), request.getUpdatedAt(), messageId)).compose(updated -> {
+							getUserId(), request.getAcceptedAt(), request.getUpdatedAt(), messageId)).compose(updated -> {
 						if (updated) {
 							return applyCachedFriendRequestDeliveryReceipt(messageId, userId).recover(e -> {
 								log.error("Failed to apply cached delivery receipt for friend request accept {}", messageId, e);
@@ -667,7 +667,7 @@ public class PhotonMessagingClient implements MessagingClient {
 							// we must still ensure the friend contact is added) from a removed,
 							// direction-flipped, or replaced request.
 							if (current == null || current.isOutgoing() || !current.isAccepted()
-									|| current.getCreatedAt() != request.getCreatedAt()) {
+									|| !expectedMessageId.equals(((PhotonFriendRequest) current).getIncomingMessageId())) {
 								log.warn("Friend request from {} changed before acceptance completed, skipping local update", userId);
 								return context.succeededFuture();
 							}
@@ -2441,9 +2441,10 @@ public class PhotonMessagingClient implements MessagingClient {
 								return Future.succeededFuture();
 							}
 
+							Id expectedMessageId = Objects.requireNonNull(((PhotonFriendRequest) fr).getIncomingMessageId());
 							long acceptedAt = PhotonFriendRequest.notInTheFuture(handshake.getTimestamp(), System.currentTimeMillis());
 							return context.onContext(repository.updateFriendRequestAccepted(
-									message.getRecipient(), fr.getMessageId(), acceptedAt, acceptedAt, message.getId()))
+									message.getRecipient(), expectedMessageId, getUserId(), acceptedAt, acceptedAt, message.getId()))
 									.compose(updated -> updated ?
 											applyCachedFriendRequestDeliveryReceipt(message.getId(), message.getRecipient()) :
 											context.succeededFuture());
@@ -2576,8 +2577,8 @@ public class PhotonMessagingClient implements MessagingClient {
 							return Future.succeededFuture();
 						}
 
-						Id expectedMessageId = request.getMessageId();
-						request.accept(acceptedAt);
+						Id expectedMessageId = Objects.requireNonNull(request.getOutgoingMessageId());
+						request.accept(from, acceptedAt);
 						log.trace("Updating friend request status to accepted: {}", from);
 
 						if (contact != null && contact.getType() == Contact.Type.FRIEND) {
@@ -2585,11 +2586,11 @@ public class PhotonMessagingClient implements MessagingClient {
 							// been synced to this one; only the request record is left to update.
 							log.trace("{} is already a friend, only updating the friend request", from);
 							return context.onContext(repository.updateFriendRequestAccepted(
-									from, expectedMessageId, request.getAcceptedAt(), request.getUpdatedAt())).mapEmpty();
+									from, expectedMessageId, from, request.getAcceptedAt(), request.getUpdatedAt())).mapEmpty();
 						}
 
 						return context.onContext(repository.updateFriendRequestAccepted(
-								from, expectedMessageId, request.getAcceptedAt(), request.getUpdatedAt())).andThen(rar -> {
+								from, expectedMessageId, from, request.getAcceptedAt(), request.getUpdatedAt())).andThen(rar -> {
 							if (rar.failed())
 								log.error("Failed to update the friend request status", rar.cause());
 							else if (!Boolean.TRUE.equals(rar.result())) {

@@ -79,6 +79,19 @@ public interface FriendRequest {
 	boolean isAccepted();
 
 	/**
+	 * Returns the identifier of the user who accepted the friend request.
+	 * <p>
+	 * For an accepted outgoing request this is the other user ({@link #getUserId()}); for an
+	 * accepted incoming request this is the local user. Returns {@code null} when the request has
+	 * not been accepted (or for legacy pre-migration incoming accepted records whose local user id
+	 * was not stored in the database).
+	 * </p>
+	 *
+	 * @return the accepting user's {@link Id}, or {@code null} if not recorded.
+	 */
+	@Nullable Id getAcceptedBy();
+
+	/**
 	 * Checks if the friend request has expired.
 	 * <p>
 	 * A request that is still pending a week after it was sent expires. Both sides count the week
@@ -117,12 +130,13 @@ public interface FriendRequest {
 	long getUpdatedAt();
 
 	/**
-	 * Returns the application-level handshake message identifier associated with this friend request.
+	 * Returns the primary application-level handshake message identifier associated with this
+	 * friend request.
 	 * <p>
-	 * For an outgoing request, this is the identifier of the outgoing friend-request handshake. For
-	 * an unaccepted incoming request, it is the identifier of the received friend-request handshake.
-	 * Once the local user accepts an incoming request, it becomes the identifier of the outgoing
-	 * acceptance handshake.
+	 * For an outgoing request, this is the identifier of the outgoing friend-request handshake.
+	 * For an unaccepted incoming request, it is the identifier of the received friend-request
+	 * handshake. Once the local user accepts an incoming request, it becomes the identifier of the
+	 * outgoing acceptance handshake (matching delivery receipts).
 	 * </p>
 	 *
 	 * @return the non-null handshake message {@link Id}.

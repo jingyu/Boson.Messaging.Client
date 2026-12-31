@@ -39,8 +39,10 @@ public class PhotonFriendRequest implements FriendRequest {
 	private final long createdAt;
 	private long updatedAt;
 	private boolean accepted;
+	private @Nullable Id acceptedBy;
 	private long acceptedAt;
-	private Id messageId;
+	private final @Nullable Id incomingMessageId;
+	private @Nullable Id outgoingMessageId;
 	private DeliveryStatus deliveryStatus;
 	private @Nullable String deliveryReason;
 	private long deliveryAt;
@@ -51,27 +53,29 @@ public class PhotonFriendRequest implements FriendRequest {
 
 	protected PhotonFriendRequest(Id userId, Id initiatorId, @Nullable String hello, long createdAt,
 	                              long updatedAt, Id messageId) {
-		this(userId, initiatorId, hello, createdAt, updatedAt, false, 0, messageId,
+		this(userId, initiatorId, hello, createdAt, updatedAt, false, null, 0,
+				Objects.requireNonNull(initiatorId, "initiatorId").equals(Objects.requireNonNull(userId, "userId"))
+						? Objects.requireNonNull(messageId, "messageId") : null,
+				initiatorId.equals(userId) ? null : Objects.requireNonNull(messageId, "messageId"),
 				DeliveryStatus.UNDELIVERED, null, 0);
 	}
 
 	protected PhotonFriendRequest(Id userId, Id initiatorId, @Nullable String hello, long createdAt,
-	                              long updatedAt, boolean accepted, long acceptedAt, Id messageId) {
-		this(userId, initiatorId, hello, createdAt, updatedAt, accepted, acceptedAt, messageId,
-				DeliveryStatus.UNDELIVERED, null, 0);
-	}
-
-	protected PhotonFriendRequest(Id userId, Id initiatorId, @Nullable String hello, long createdAt,
-	                              long updatedAt, boolean accepted, long acceptedAt, Id messageId,
+	                              long updatedAt, boolean accepted, @Nullable Id acceptedBy, long acceptedAt,
+	                              @Nullable Id incomingMessageId, @Nullable Id outgoingMessageId,
 	                              DeliveryStatus deliveryStatus, @Nullable String deliveryReason, long deliveryAt) {
 		this.userId = Objects.requireNonNull(userId, "userId");
 		this.initiatorId = Objects.requireNonNull(initiatorId, "initiatorId");
+		if (incomingMessageId == null && outgoingMessageId == null)
+			throw new IllegalArgumentException("At least one of incomingMessageId or outgoingMessageId must be non-null");
 		this.hello = hello;
 		this.createdAt = createdAt;
 		this.updatedAt = updatedAt != 0 ? updatedAt : createdAt;
 		this.accepted = accepted;
+		this.acceptedBy = acceptedBy;
 		this.acceptedAt = acceptedAt;
-		this.messageId = Objects.requireNonNull(messageId, "messageId");
+		this.incomingMessageId = incomingMessageId;
+		this.outgoingMessageId = outgoingMessageId;
 		this.deliveryStatus = Objects.requireNonNull(deliveryStatus, "deliveryStatus");
 		this.deliveryReason = deliveryReason;
 		this.deliveryAt = deliveryAt;
@@ -131,26 +135,31 @@ public class PhotonFriendRequest implements FriendRequest {
 		return accepted;
 	}
 
-	protected void accept() {
-		accepted = true;
-		acceptedAt = System.currentTimeMillis();
-		updatedAt = acceptedAt;
+	@Override
+	public @Nullable Id getAcceptedBy() {
+		return acceptedBy;
 	}
 
-	protected void accept(long timestamp) {
-		accepted = true;
-		acceptedAt = timestamp;
-		updatedAt = timestamp;
+	protected void accept(Id acceptedBy) {
+		accept(acceptedBy, System.currentTimeMillis());
 	}
 
-	protected void accept(long timestamp, Id acceptMessageId) {
-		accepted = true;
-		acceptedAt = timestamp;
-		updatedAt = timestamp;
-		messageId = Objects.requireNonNull(acceptMessageId, "acceptMessageId");
-		deliveryStatus = DeliveryStatus.UNDELIVERED;
-		deliveryReason = null;
-		deliveryAt = 0;
+	protected void accept(Id acceptedBy, long timestamp) {
+		this.accepted = true;
+		this.acceptedBy = Objects.requireNonNull(acceptedBy, "acceptedBy");
+		this.acceptedAt = timestamp;
+		this.updatedAt = timestamp;
+	}
+
+	protected void accept(Id acceptedBy, long timestamp, Id acceptMessageId) {
+		this.accepted = true;
+		this.acceptedBy = Objects.requireNonNull(acceptedBy, "acceptedBy");
+		this.acceptedAt = timestamp;
+		this.updatedAt = timestamp;
+		this.outgoingMessageId = Objects.requireNonNull(acceptMessageId, "acceptMessageId");
+		this.deliveryStatus = DeliveryStatus.UNDELIVERED;
+		this.deliveryReason = null;
+		this.deliveryAt = 0;
 	}
 
 	@Override
@@ -189,9 +198,17 @@ public class PhotonFriendRequest implements FriendRequest {
 		return updatedAt;
 	}
 
+	protected @Nullable Id getIncomingMessageId() {
+		return incomingMessageId;
+	}
+
+	protected @Nullable Id getOutgoingMessageId() {
+		return outgoingMessageId;
+	}
+
 	@Override
 	public Id getMessageId() {
-		return messageId;
+		return outgoingMessageId != null ? outgoingMessageId : Objects.requireNonNull(incomingMessageId);
 	}
 
 	@Override

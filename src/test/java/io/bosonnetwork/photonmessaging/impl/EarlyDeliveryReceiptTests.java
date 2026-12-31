@@ -481,7 +481,7 @@ class EarlyDeliveryReceiptTests {
 			}).compose(v -> awaitFriendReceipt()).compose(v -> store.getFriendRequest(recipient)).map(saved -> {
 				context.verify(() -> {
 					assertSame(clientContext, updateContext);
-					assertEquals(messageId, saved.messageId());
+					assertEquals(messageId, saved.outgoingMessageId());
 					assertEquals(DeliveryStatus.RECIPIENT_UNKNOWN, saved.deliveryStatus());
 					assertEquals(123L, saved.deliveryAt());
 					assertEquals(List.of("friend-receipt"), events);
@@ -498,8 +498,8 @@ class EarlyDeliveryReceiptTests {
 		Id peer = Id.random();
 		Id incomingId = Id.random();
 		Id acceptId = Id.random();
-		StoredFriendRequest incoming = new StoredFriendRequest(peer, peer, "hi", 100L, 100L, false, 0L,
-				incomingId, DeliveryStatus.UNDELIVERED, null, 0L);
+		StoredFriendRequest incoming = new StoredFriendRequest(peer, peer, "hi", 100L, 100L, false, null, 0L,
+				incomingId, null, DeliveryStatus.UNDELIVERED, null, 0L);
 		run(() -> store.putFriendRequest(incoming)
 				.compose(v -> client.processDeliveryReceipt(new MessageDeliveryReceipt(acceptId, DeliveryStatus.FEDERATION_REFUSED, "refused", 456L)))
 				.compose(v -> {
@@ -510,7 +510,9 @@ class EarlyDeliveryReceiptTests {
 				.compose(v -> store.getFriendRequest(peer)).map(saved -> {
 					context.verify(() -> {
 						assertTrue(saved.accepted());
-						assertEquals(acceptId, saved.messageId());
+						assertEquals(client.getUserId(), saved.acceptedBy());
+						assertEquals(incomingId, saved.incomingMessageId());
+						assertEquals(acceptId, saved.outgoingMessageId());
 						assertEquals(DeliveryStatus.FEDERATION_REFUSED, saved.deliveryStatus());
 						assertEquals("refused", saved.deliveryReason());
 						assertEquals(456L, saved.deliveryAt());
@@ -528,8 +530,8 @@ class EarlyDeliveryReceiptTests {
 		long now = 500L;
 		Id acceptId = DeviceOriginated.generateId(client.getDeviceId(), now);
 		Id incomingId = Id.random();
-		StoredFriendRequest incoming = new StoredFriendRequest(peer, peer, "hi", 100L, 100L, false, 0L,
-				incomingId, DeliveryStatus.UNDELIVERED, null, 0L);
+		StoredFriendRequest incoming = new StoredFriendRequest(peer, peer, "hi", 100L, 100L, false, null, 0L,
+				incomingId, null, DeliveryStatus.UNDELIVERED, null, 0L);
 		run(() -> store.putFriendRequest(incoming)
 				.compose(v -> client.processDeliveryReceipt(new MessageDeliveryReceipt(acceptId, DeliveryStatus.DELIVERED, null, 600L)))
 				.compose(v -> outboxHandshake(acceptId, peer, Handshake.friendRequestAccept(new byte[64], now)))
@@ -539,7 +541,7 @@ class EarlyDeliveryReceiptTests {
 						assertEquals(0, friendUpdates);
 						assertTrue(friendReceipts.isEmpty());
 					});
-					return store.updateFriendRequestAccepted(peer, incomingId, 550L, 550L, acceptId)
+					return store.updateFriendRequestAccepted(peer, incomingId, client.getUserId(), 550L, 550L, acceptId)
 							.compose(updated -> {
 								context.verify(() -> assertTrue(updated));
 								return client.applyCachedFriendRequestDeliveryReceipt(acceptId, peer);
@@ -549,7 +551,9 @@ class EarlyDeliveryReceiptTests {
 				.compose(v -> store.getFriendRequest(peer)).map(saved -> {
 					context.verify(() -> {
 						assertTrue(saved.accepted());
-						assertEquals(acceptId, saved.messageId());
+						assertEquals(client.getUserId(), saved.acceptedBy());
+						assertEquals(incomingId, saved.incomingMessageId());
+						assertEquals(acceptId, saved.outgoingMessageId());
 						assertEquals(DeliveryStatus.DELIVERED, saved.deliveryStatus());
 						assertEquals(600L, saved.deliveryAt());
 						assertEquals(1, friendUpdates);
@@ -563,8 +567,8 @@ class EarlyDeliveryReceiptTests {
 		Id peer = Id.random();
 		Id messageId = Id.random();
 		failFriendUpdate = true;
-		StoredFriendRequest outgoing = new StoredFriendRequest(peer, client.getUserId(), "hi", 100L, 100L, false, 0L,
-				messageId, DeliveryStatus.UNDELIVERED, null, 0L);
+		StoredFriendRequest outgoing = new StoredFriendRequest(peer, client.getUserId(), "hi", 100L, 100L, false, null, 0L,
+				null, messageId, DeliveryStatus.UNDELIVERED, null, 0L);
 		run(() -> store.putFriendRequest(outgoing)
 				.compose(v -> client.processDeliveryReceipt(receipt(messageId)))
 				.compose(v -> Future.<Void>failedFuture("expected friend status write failure"), e -> Future.succeededFuture())
@@ -589,10 +593,10 @@ class EarlyDeliveryReceiptTests {
 		Id newMessageId = Id.random();
 		delayedFriendMessage = oldMessageId;
 		friendLookup = Promise.promise();
-		StoredFriendRequest first = new StoredFriendRequest(peer, client.getUserId(), "first", 100L, 100L, false, 0L,
-				oldMessageId, DeliveryStatus.UNDELIVERED, null, 0L);
-		StoredFriendRequest resent = new StoredFriendRequest(peer, client.getUserId(), "second", 200L, 200L, false, 0L,
-				newMessageId, DeliveryStatus.UNDELIVERED, null, 0L);
+		StoredFriendRequest first = new StoredFriendRequest(peer, client.getUserId(), "first", 100L, 100L, false, null, 0L,
+				null, oldMessageId, DeliveryStatus.UNDELIVERED, null, 0L);
+		StoredFriendRequest resent = new StoredFriendRequest(peer, client.getUserId(), "second", 200L, 200L, false, null, 0L,
+				null, newMessageId, DeliveryStatus.UNDELIVERED, null, 0L);
 		run(() -> store.putFriendRequest(first).compose(v -> {
 			Future<Void> processing = client.processDeliveryReceipt(receipt(oldMessageId));
 			return store.putFriendRequest(resent).compose(vv -> {
@@ -603,7 +607,7 @@ class EarlyDeliveryReceiptTests {
 			context.verify(() -> {
 				assertEquals(1, friendUpdates);
 				assertTrue(friendReceipts.isEmpty());
-				assertEquals(newMessageId, saved.messageId());
+				assertEquals(newMessageId, saved.outgoingMessageId());
 				assertEquals(DeliveryStatus.UNDELIVERED, saved.deliveryStatus());
 				assertEquals(0L, saved.deliveryAt());
 			});
@@ -617,8 +621,8 @@ class EarlyDeliveryReceiptTests {
 		Id messageId = Id.random();
 		delayedFriendMessage = messageId;
 		friendLookup = Promise.promise();
-		StoredFriendRequest outgoing = new StoredFriendRequest(peer, client.getUserId(), "hi", 100L, 100L, false, 0L,
-				messageId, DeliveryStatus.UNDELIVERED, null, 0L);
+		StoredFriendRequest outgoing = new StoredFriendRequest(peer, client.getUserId(), "hi", 100L, 100L, false, null, 0L,
+				null, messageId, DeliveryStatus.UNDELIVERED, null, 0L);
 		run(() -> {
 			Future<Void> first = client.processDeliveryReceipt(receipt(messageId));
 			return store.putFriendRequest(outgoing)
@@ -656,7 +660,7 @@ class EarlyDeliveryReceiptTests {
 				.compose(v -> store.getFriendRequest(recipient))
 				.compose(afterReplay -> {
 					context.verify(() -> {
-						assertEquals(firstId, afterReplay.messageId());
+						assertEquals(firstId, afterReplay.outgoingMessageId());
 						assertEquals(DeliveryStatus.DELIVERED, afterReplay.deliveryStatus());
 						assertEquals(150L, afterReplay.deliveryAt());
 					});
@@ -669,7 +673,7 @@ class EarlyDeliveryReceiptTests {
 				.compose(v -> store.getFriendRequest(recipient))
 				.map(afterResend -> {
 					context.verify(() -> {
-						assertEquals(resendId, afterResend.messageId());
+						assertEquals(resendId, afterResend.outgoingMessageId());
 						assertEquals("hello again", afterResend.hello());
 						assertEquals(DeliveryStatus.DELIVERED, afterResend.deliveryStatus());
 						assertEquals(250L, afterResend.deliveryAt());
@@ -701,7 +705,7 @@ class EarlyDeliveryReceiptTests {
 					.map(saved -> {
 						context.verify(() -> {
 							assertEquals(2, friendPuts);
-							assertEquals(messageId, saved.messageId());
+							assertEquals(messageId, saved.outgoingMessageId());
 							assertEquals(DeliveryStatus.DELIVERED, saved.deliveryStatus());
 							assertEquals(150L, saved.deliveryAt());
 						});
@@ -717,10 +721,10 @@ class EarlyDeliveryReceiptTests {
 		Id replacementId = Id.random();
 		delayedContact = peer;
 		contactGate = Promise.promise();
-		StoredFriendRequest original = new StoredFriendRequest(peer, client.getUserId(), "first", 100L, 100L, false, 0L,
-				originalId, DeliveryStatus.DELIVERED, null, 120L);
-		StoredFriendRequest replacement = new StoredFriendRequest(peer, client.getUserId(), "second", 200L, 200L, false, 0L,
-				replacementId, DeliveryStatus.UNDELIVERED, null, 0L);
+		StoredFriendRequest original = new StoredFriendRequest(peer, client.getUserId(), "first", 100L, 100L, false, null, 0L,
+				null, originalId, DeliveryStatus.DELIVERED, null, 120L);
+		StoredFriendRequest replacement = new StoredFriendRequest(peer, client.getUserId(), "second", 200L, 200L, false, null, 0L,
+				null, replacementId, DeliveryStatus.UNDELIVERED, null, 0L);
 
 		Handshake accept = Handshake.friendRequestAccept(new byte[Signature.PrivateKey.BYTES], 150L);
 		accept.setFrom(peer);
@@ -749,7 +753,7 @@ class EarlyDeliveryReceiptTests {
 					Object contact = cf.resultAt(1);
 					context.verify(() -> {
 						assertFalse(saved.accepted());
-						assertEquals(replacementId, saved.messageId());
+						assertEquals(replacementId, saved.outgoingMessageId());
 						assertEquals("second", saved.hello());
 						assertEquals(DeliveryStatus.UNDELIVERED, saved.deliveryStatus());
 						assertNull(contact);
@@ -802,9 +806,10 @@ class EarlyDeliveryReceiptTests {
 				.compose(v -> {
 					long t0 = System.currentTimeMillis() - 100L;
 					return store.putFriendRequest(new StoredFriendRequest(
-							peerCold, peerCold, "hi cold", t0, t0, false, 0L,
-							coldRequestId, DeliveryStatus.UNDELIVERED, null, 0L))
-							.compose(vv -> store.updateFriendRequestAccepted(peerCold, coldRequestId, t0 + 10L, t0 + 10L, coldAcceptId))
+							peerCold, peerCold, "hi cold", t0, t0, false, null, 0L,
+							coldRequestId, null, DeliveryStatus.UNDELIVERED, null, 0L))
+							.compose(vv -> store.updateFriendRequestAccepted(
+									peerCold, coldRequestId, client.getUserId(), t0 + 10L, t0 + 10L, coldAcceptId))
 							.compose(updated -> {
 								context.verify(() -> assertTrue(updated));
 								return store.updateFriendRequestDeliveryStatus(coldAcceptId, DeliveryStatus.DELIVERED, null, 650L);
@@ -818,12 +823,16 @@ class EarlyDeliveryReceiptTests {
 					StoredFriendRequest savedCold = cf.resultAt(1);
 					context.verify(() -> {
 						assertTrue(savedPaused.accepted());
-						assertEquals(acceptId, savedPaused.messageId());
+						assertEquals(client.getUserId(), savedPaused.acceptedBy());
+						assertEquals(origRequestId, savedPaused.incomingMessageId());
+						assertEquals(acceptId, savedPaused.outgoingMessageId());
 						assertEquals(DeliveryStatus.DELIVERED, savedPaused.deliveryStatus());
 						assertEquals(150L, savedPaused.deliveryAt());
 
 						assertTrue(savedCold.accepted());
-						assertEquals(coldAcceptId, savedCold.messageId());
+						assertEquals(client.getUserId(), savedCold.acceptedBy());
+						assertEquals(coldRequestId, savedCold.incomingMessageId());
+						assertEquals(coldAcceptId, savedCold.outgoingMessageId());
 						assertEquals(DeliveryStatus.DELIVERED, savedCold.deliveryStatus());
 						assertEquals(650L, savedCold.deliveryAt());
 					});

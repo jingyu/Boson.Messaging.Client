@@ -150,13 +150,14 @@ class MessagingRepository {
 		return store.updateFriendRequestDeliveryStatus(messageId, status, reason, deliveryAt);
 	}
 
-	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, long acceptedAt, long updatedAt) {
-		return store.updateFriendRequestAccepted(userId, expectedMessageId, acceptedAt, updatedAt);
+	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, Id acceptedBy,
+													   long acceptedAt, long updatedAt) {
+		return store.updateFriendRequestAccepted(userId, expectedMessageId, acceptedBy, acceptedAt, updatedAt);
 	}
 
-	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, long acceptedAt, long updatedAt,
-													   Id acceptMessageId) {
-		return store.updateFriendRequestAccepted(userId, expectedMessageId, acceptedAt, updatedAt, acceptMessageId);
+	public Future<Boolean> updateFriendRequestAccepted(Id userId, Id expectedMessageId, Id acceptedBy,
+													   long acceptedAt, long updatedAt, Id acceptMessageId) {
+		return store.updateFriendRequestAccepted(userId, expectedMessageId, acceptedBy, acceptedAt, updatedAt, acceptMessageId);
 	}
 
 	public Future<List<FriendRequest>> getFriendRequests() {
@@ -360,8 +361,10 @@ class MessagingRepository {
 				request.getCreatedAt(),
 				request.getUpdatedAt(),
 				request.isAccepted(),
+				request.getAcceptedBy(),
 				request.getAcceptedAt(),
-				request.getMessageId(),
+				request.getIncomingMessageId(),
+				request.getOutgoingMessageId(),
 				request.getDeliveryStatus(),
 				request.getDeliveryReason(),
 				request.getDeliveryAt());
@@ -416,7 +419,8 @@ class MessagingRepository {
 
 	private PhotonFriendRequest toFriendRequest(StoredFriendRequest r) {
 		return new PhotonFriendRequest(r.id(), r.initiator(), r.hello(), r.createdAt(), r.updatedAt(),
-				r.accepted(), r.acceptedAt(), r.messageId(), r.deliveryStatus(), r.deliveryReason(), r.deliveryAt());
+				r.accepted(), r.acceptedBy(), r.acceptedAt(), r.incomingMessageId(), r.outgoingMessageId(),
+				r.deliveryStatus(), r.deliveryReason(), r.deliveryAt());
 	}
 
 	private ChannelMember toMember(StoredChannelMember r) {
